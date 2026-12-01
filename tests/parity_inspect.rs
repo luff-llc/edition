@@ -25,6 +25,23 @@ fn validates_source_roots_before_reporting_catalog_readiness() {
 }
 
 #[test]
+fn reads_and_removes_tracker_with_relative_tmpdir() {
+    let caller = tmp("relative-tmpdir");
+    let scratch = caller.join("scratch");
+    fs::create_dir(&scratch).expect("create caller's temporary directory");
+    let config = fixture().join("ready.toml");
+    let out = edition_env(
+        &caller,
+        &["--config", config.to_str().expect("config path"), "parity", "inspect", "1.2.0"],
+        &[("TMPDIR", "scratch")],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert!(out.stdout.contains("catalog reports 1/1 carried items ready"), "{}", out.all());
+    fs::remove_dir(scratch).expect("tracker should have been removed");
+    fs::remove_dir(caller).expect("remove caller directory");
+}
+
+#[test]
 fn reports_each_open_item_and_its_reason_from_track() {
     let out = inspect(&fixture().join("ready.toml"), "1.1.0");
     assert_eq!(out.code, 1, "{}", out.all());

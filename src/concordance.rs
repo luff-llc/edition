@@ -52,7 +52,10 @@ pub fn releases(l: &Loaded) -> Result<Vec<Release>, String> {
 
 fn track<T: serde::de::DeserializeOwned>(mut cmd: Command, dir: &Path) -> Result<Vec<T>, String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let out = std::env::temp_dir().join(format!("edition-track-{}-{nanos}.json", std::process::id()));
+    // Concordance may run from the config directory while TMPDIR is relative to Edition's caller.
+    let temp =
+        std::path::absolute(std::env::temp_dir()).map_err(|e| format!("cannot resolve temporary directory: {e}"))?;
+    let out = temp.join(format!("edition-track-{}-{nanos}.json", std::process::id()));
     let status = cmd
         .arg("track")
         .arg(dir)
