@@ -10,6 +10,9 @@ pub const USAGE: &str = "edition: release lines, tags, channels and a deploy led
 USAGE
   edition status                         lines, tags, what each channel holds
   edition plan <X.Y.Z>                   what a release needs and what is still in flight for it
+  edition evidence ledger CHANNEL        show cached release entries and their canonical digests
+  edition evidence reconcile FILE        reconcile a selected release from cached ledger and independent evidence
+  edition evidence observe FILE ARTIFACT  hash destination bytes with observer metadata (--by)
   edition parity inspect <version>       validate source roots and show carried-item readiness
   edition bump <version>                 set every version file (local)
   edition cut <X.Y>                      create release/X.Y from main
@@ -174,6 +177,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
     let p = &o.pos;
     let cmd = need(p, 0, "command")?;
     match cmd {
+        "evidence" => crate::reconcile::command(&ctx, &p[1..]),
         "status" => commands::status(&ctx),
         "plan" => commands::plan(&ctx, need(p, 1, "version")?),
         "bump" => commands::bump(&ctx, need(p, 1, "version")?),

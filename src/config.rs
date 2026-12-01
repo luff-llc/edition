@@ -165,11 +165,23 @@ pub struct Channel {
     pub allow_prerelease: bool,
     /// The platform this channel ships (a key of `[platforms]`).
     pub platform: Option<String>,
+    /// Optional independent evidence for a source channel before deploying this build.
+    pub source_evidence: Option<SourceEvidence>,
     /// Channels that must already hold the same commit (per the ledger) before this one
     /// takes it: a readiness gate with recorded evidence, never a date.
     #[serde(default)]
     pub requires: Vec<String>,
     pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEvidence {
+    pub channel: String,
+    /// Independently maintained selection outside the candidate checkout.
+    pub selection: String,
+    #[serde(default)]
+    pub require_register: bool,
 }
 
 /// Limits on the tree a deploy's checks run on (`[check_tree]`). A tree over any of them
@@ -940,6 +952,16 @@ impl Loaded {
             if let Some(p) = &ch.platform {
                 if !c.platforms.contains_key(p) {
                     errs.push(format!("channel {name}: platform `{p}` is not in [platforms]"));
+                }
+            }
+            if let Some(e) = &ch.source_evidence {
+                if !std::path::Path::new(&e.selection).is_absolute()
+                    || !ch.requires.contains(&e.channel)
+                    || &e.channel == name
+                    || ch.tier == Tier::Dev
+                    || ch.platform.is_none()
+                {
+                    errs.push(format!("channel {name}: source_evidence needs an absolute selection path, a different required source channel and a recorded platform"));
                 }
             }
             for r in &ch.requires {

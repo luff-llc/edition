@@ -199,3 +199,6 @@ compile.
 ## License
 
 Apache-2.0.
+
+[Release evidence intake](docs/release-evidence.md) describes `edition evidence`,
+the independent destination observation, and the optional per-channel source evidence gate.

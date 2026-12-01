@@ -1450,6 +1450,19 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     }
     let version_now = verdict.version.clone().unwrap_or_default();
     let mut gate_evidence = Vec::new();
+    let mut selection_pin = None;
+    if let Some(gate) = &ch.source_evidence {
+        let check =
+            crate::reconcile::promotion_gate(c, gate, &commit, &version_now, build.as_deref(), ch.platform.as_deref());
+        match check {
+            Ok((pin, summary)) => {
+                verdict.notes.push(summary.clone());
+                gate_evidence.push(summary);
+                selection_pin = Some(pin);
+            }
+            Err(reason) => problems.push(format!("release evidence: {reason}")),
+        }
+    }
     for name in &ch.checks {
         let Some(ck) = l.cfg.checks.get(name) else { continue };
         if ck.kind != "parity" {
@@ -1488,6 +1501,9 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     ];
     let title = format!("Deploy {r} ({}) to {channel} [{} tier, {}]", short(&commit), ch.tier.name(), ch.target);
     let mut plan = Plan::new(&title, &l.cfg.remote);
+    if let Some(pin) = selection_pin {
+        plan.fact("source-evidence-selection-sha256", &pin);
+    }
     if !dev {
         if let Err(e) = c.bind(&mut plan, &view) {
             return refuse(&[e]);
