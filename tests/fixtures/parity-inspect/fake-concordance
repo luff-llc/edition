@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+fixture=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+fail() { echo "unexpected Concordance invocation: $*" >&2; exit 64; }
+
+[ "$2" = "$fixture/catalog" ] || fail "$@"
+case "$1" in
+    track)
+        [ "$#" = 6 ] && [ "$3" = --format ] && [ "$4" = json ] && [ "$5" = --out ] || fail "$@"
+        case "$6" in
+            "$fixture"/*) fail "track output inside fixture" ;;
+            /*) cat "$2/track.json" > "$6" ;;
+            *) fail "expected an absolute report path" ;;
+        esac
+        ;;
+    validate)
+        [ "$#" = 7 ] && [ "$3" = --require-roots ] &&
+            [ "$4" = --root ] && [ "$5" = "android=$fixture/Android sources" ] &&
+            [ "$6" = --root ] && [ "$7" = "ios=$fixture/ios" ] || fail "$@"
+        if [ ! -f "${5#android=}/feature.txt" ] || [ ! -f "${7#ios=}/feature.txt" ]; then
+            echo "missing evidence: feature.txt" >&2
+            exit 1
+        fi
+        ;;
+    *) fail "$@" ;;
+esac

@@ -1,0 +1,10 @@
+product = "example"
+
+[concordance]
+bin = "./fake-concordance"
+catalog = "catalog"
+release = "example-{version}"
+
+[concordance.roots]
+android = "Android sources"
+ios = "ios"

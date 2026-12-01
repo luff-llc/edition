@@ -299,6 +299,9 @@ pub fn d_deny() -> Vec<String> {
 #[serde(deny_unknown_fields)]
 pub struct ConcordanceCfg {
     pub catalog: String,
+    /// Explicit checkout roots for parity inspection, keyed by Concordance platform.
+    #[serde(default)]
+    pub roots: BTreeMap<String, String>,
     #[serde(default = "d_release_id")]
     pub release: String,
     #[serde(default = "d_concordance_bin")]

@@ -1,0 +1,29 @@
+{
+  "releases": [
+    {
+      "id": "example-1.2.0",
+      "state": "candidate",
+      "builds": { "ios": "12", "android": "9" },
+      "carries": [{ "id": "feature.search", "ready": true }]
+    },
+    {
+      "id": "example-1.1.0",
+      "state": "candidate",
+      "builds": { "ios": "11" },
+      "carries": [
+        {
+          "id": "feature.search",
+          "ready": false,
+          "unverified": { "ios": "missing independent verification" }
+        },
+        { "id": "issue.search", "ready": false, "state": "open" }
+      ]
+    },
+    {
+      "id": "example-1.3.0",
+      "state": "planned",
+      "builds": {},
+      "carries": [{ "id": "feature.search", "ready": true }]
+    }
+  ]
+}
