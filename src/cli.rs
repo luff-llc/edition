@@ -10,6 +10,7 @@ pub const USAGE: &str = "edition: release lines, tags, channels and a deploy led
 USAGE
   edition status                         lines, tags, what each channel holds
   edition plan <X.Y.Z>                   what a release needs and what is still in flight for it
+  edition parity inspect <version>       validate source roots and show carried-item readiness
   edition bump <version>                 set every version file (local)
   edition cut <X.Y>                      create release/X.Y from main
   edition rc <X.Y.Z>                     next pre-release tag on the line
@@ -144,6 +145,12 @@ fn dispatch(o: Opts) -> Result<i32, String> {
     if let Some(r) = &o.root {
         let dir = crate::util::resolve_path(&cwd, r);
         l.root = dir.canonicalize().map_err(|e| format!("--root {}: {e}", dir.display()))?;
+    }
+    if o.pos.first().is_some_and(|cmd| cmd == "parity") {
+        return match o.pos.as_slice() {
+            [_, step, version] if step == "inspect" => crate::concordance::inspect(&l, version),
+            _ => Err("usage: edition parity inspect <version>".into()),
+        };
     }
     let git = Git::with_env(&l.root, &l.run_path(), &l.cfg.run.tool_env);
     let by =
