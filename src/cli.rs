@@ -11,6 +11,7 @@ USAGE
   edition status                         lines, tags, what each channel holds
   edition plan <X.Y.Z>                   what a release needs and what is still in flight for it
   edition evidence ledger CHANNEL        show cached release entries and their canonical digests
+  edition evidence attach-register SELECTION EXPORT SHA256    emit a selection referencing a pinned Register export
   edition evidence reconcile FILE        reconcile a selected release from cached ledger and independent evidence
   edition evidence observe FILE ARTIFACT  hash destination bytes with observer metadata (--by)
   edition parity inspect <version>       validate source roots and show carried-item readiness

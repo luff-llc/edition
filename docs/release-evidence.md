@@ -72,3 +72,14 @@ require_register = true
 Both `deploy` and `promote` use the destination's policy. The selection must live outside the candidate checkout. Edition reads and reconciles it for each plan construction and binds its digest into the ordinary confirmation receipt. Successful outward runs record the selection and source artifact digests in the existing ledger's evidence field. Independent confirmation of the *new* destination needs a new observation once that destination has received the release.
 
 `reconciled` exits 0. `failed`, `partial` and `historical-observation` exit 1. Invalid or substituted input exits 2.
+
+### Use Register's export directly
+
+Keep the Register evidence directory below the independently maintained selection's directory. Use the exact file digest received through the runner's authenticated delivery. Register's `edition-register.json` contains the five file pins, canonical IDs, lane, runner principal and executable revision. Edition resolves the five pins relative to that exported file.
+
+```sh
+edition evidence attach-register release.json measurements/edition-register.json "$TRUSTED_EXPORT_SHA256" > measured-release.json
+edition evidence reconcile measured-release.json
+```
+
+Write the generated selection alongside the original so its relative paths retain their meaning. Attaching evidence checks its file hashes and subject and emits a selection even for a regression or an incomplete measurement. Reconciliation reports the verdict. Each sealed candidate trial must name the selected binary under `measured-artifact`. A different digest is rejected. Older measurements lacking the field remain partial. Authentication of the runner and selection of the expected export digest belong to the release authority.

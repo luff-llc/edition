@@ -61,6 +61,7 @@ struct Selection {
     ledger_sha256: Option<String>,
     project: Option<ProjectEvidence>,
     register: Option<Register>,
+    register_export: Option<FilePin>,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +279,40 @@ fn reconcile_project(
     Ok(())
 }
 
+/// Resolve nested pins relative to Register's own exported directory, keeping every
+/// reference in the final report relative to the authority's selection.
+fn imported_register(root: &Path, fragment: &FilePin) -> Result<Register, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Export { register: Register }
+    let export: Export = serde_json::from_value(fragment.read(root)?)
+        .map_err(|e| format!("invalid Register export: {e}"))?;
+    let mut reg = export.register;
+    let parent = Path::new(&fragment.file).parent().ok_or("invalid Register export path")?;
+    for pin in [&mut reg.gate, &mut reg.manifest, &mut reg.baseline, &mut reg.candidate, &mut reg.run_receipt] {
+        safefs::checked(&root.join(parent), &pin.file)?;
+        pin.file = parent.join(&pin.file).to_str().ok_or("expected a UTF-8 evidence path")?.to_owned();
+    }
+    Ok(reg)
+}
+
+fn attach_register(selection: &Path, file: &str, expected: &str) -> Result<Value, String> {
+    let path = selection.canonicalize().map_err(|e| e.to_string())?;
+    let root = path.parent().ok_or("selection path has no parent")?;
+    let path_bytes = bounded(&path)?;
+    let original: Selection = serde_json::from_slice(&path_bytes).map_err(|e| e.to_string())?;
+    if original.format != "edition.release-selection/v1" || original.register.is_some() || original.register_export.is_some() {
+        return Err("select a v1 release with no existing Register input".into());
+    }
+    check_subject(&original.subject)?;
+    let pin = FilePin { file: file.to_owned(), sha256: expected.to_owned() };
+    let reg = imported_register(root, &pin)?;
+    reconcile_register(root, &original, &reg, &mut Vec::new(), &mut Vec::new())?;
+    let mut value: Value = serde_json::from_slice(&path_bytes).map_err(|e| e.to_string())?;
+    value["register_export"] = json!({"file":file,"sha256":expected});
+    Ok(value)
+}
+
 fn reconcile_register(
     root: &Path,
     s: &Selection,
@@ -321,10 +356,44 @@ fn reconcile_register(
     {
         return Err("Register receipt, lane, executable, artifact, manifest, anchor or candidate mismatch".into());
     }
+    let trials = run["trial_ids"].as_array().ok_or("missing Register trial IDs")?;
+    let trial_evidence = run["evidence"].as_object().ok_or("missing Register per-trial evidence")?;
+    let minimum = manifest["lanes"][&reg.lane]["min_samples"].as_u64().ok_or("missing minimum sample count")?;
+    let mut unique = std::collections::BTreeSet::new();
+    if minimum < 5 || trials.len() < minimum as usize || trials.len() != trial_evidence.len() {
+        return Err("Register trial coverage differs from the selected lane".into());
+    }
+    let mut unbound = false;
+    for trial in trials {
+        let id = trial.as_str().filter(|s| !s.trim().is_empty()).ok_or("invalid Register trial ID")?;
+        let evidence = trial_evidence.get(id).and_then(Value::as_object).ok_or("missing Register trial evidence")?;
+        if !unique.insert(id) { return Err("duplicate Register trial ID".into()); }
+        match evidence.get("measured-artifact") {
+            Some(v) if v.as_str() == Some(subject.artifact_sha256.as_str()) => {}
+            Some(_) => return Err("a Register trial measured a different artifact".into()),
+            None => unbound = true,
+        }
+    }
+    if unbound { missing.push("some Register trials have no sealed measured-artifact digest".into()); }
     let metrics = gate["metrics"].as_object().ok_or("Register metrics missing")?;
     let rules = manifest["lanes"][&reg.lane]["metrics"].as_object().ok_or("Register lane missing from manifest")?;
     if rules.is_empty() || metrics.len() != rules.len() || rules.keys().any(|name| !metrics.contains_key(name)) {
         return Err("Register report does not cover the selected manifest metrics".into());
+    }
+    for (name, rule) in rules {
+        let metric = &metrics[name];
+        if !rule["unit"].is_string() || metric["unit"] != rule["unit"] {
+            return Err(format!("Register metric unit mismatch for {name}"));
+        }
+        for (label, record) in [("baseline", &baseline), ("candidate", &candidate)] {
+            let samples = record["run"]["samples"].get(name).and_then(Value::as_array)
+                .ok_or_else(|| format!("missing {label} samples for {name}"))?;
+            let trials = record["run"]["trial_ids"].as_array().ok_or("missing Register trial IDs")?;
+            if samples.len() != trials.len() || (samples.len() as u64) < minimum
+                || metric[label]["n"].as_u64() != Some(samples.len() as u64) {
+                return Err(format!("Register metric coverage differs from sealed {label} records for {name}"));
+            }
+        }
     }
     if gate["verdict"] == "regression" || metrics.values().any(|metric| metric["verdict"] == "regression") {
         failures.push("performance regression".into());
@@ -456,7 +525,14 @@ pub fn reconcile(c: &Ctx, selection_path: &Path) -> Result<Report, String> {
     } else {
         missing.push("project acceptance missing".into());
     }
-    if let Some(reg) = &s.register {
+    if s.register.is_some() && s.register_export.is_some() {
+        return Err("select either a Register export or inline Register evidence".into());
+    }
+    let imported = s.register_export.as_ref().map(|pin| imported_register(root, pin)).transpose()?;
+    if let Some(pin) = &s.register_export {
+        evidence.push(pin.reference("register-export"));
+    }
+    if let Some(reg) = imported.as_ref().or(s.register.as_ref()) {
         reconcile_register(root, &s, reg, &mut missing, &mut failures)?;
         evidence.extend([
             reg.gate.reference("register-gate"),
@@ -568,8 +644,9 @@ pub fn command(c: &Ctx, args: &[String]) -> Result<i32, String> {
             let code = i32::from(report.verdict != "reconciled");
             (serde_json::to_value(&report).map_err(|e| e.to_string())?, code)
         }
+        [verb, selection, file, sha] if verb == "attach-register" => (attach_register(Path::new(selection), file, sha)?, 0),
         [verb, metadata, artifact] if verb == "observe" => (observe(Path::new(metadata), Path::new(artifact), &c.by)?, 0),
-        _ => return Err("usage: edition evidence ledger CHANNEL | edition evidence reconcile SELECTION.json | edition evidence observe METADATA.json ARTIFACT --by OBSERVER".into()),
+        _ => return Err("usage: edition evidence ledger CHANNEL | edition evidence reconcile SELECTION.json | edition evidence attach-register SELECTION.json EXPORT.json SHA256 | edition evidence observe METADATA.json ARTIFACT --by OBSERVER".into()),
     };
     crate::say!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
     Ok(code)
