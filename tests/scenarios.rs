@@ -5,6 +5,43 @@ use common::*;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (root, work) = project("stale-run", BASE_CONFIG, "0.6.0-dev");
+    let before = git(&work, &["rev-parse", "HEAD"]);
+    let writer = other_clone(&root, "writer");
+    git(&writer, &["checkout", "-q", "-B", "main", "origin/main"]);
+    let mut run = Command::new(env!("CARGO_BIN_EXE_edition"));
+    let mut child = run.current_dir(&work)
+        .args(["run", "--every", "1", "--", "sh", "-c", "echo \"$EDITION_RUN_LINE $EDITION_RUN_COMMIT\"; exec sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut started = String::new();
+    stdout.read_line(&mut started).unwrap();
+    assert_eq!(started.trim(), format!("lib:main {before}"));
+
+    write(&writer, "Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.6.1-dev\"\n");
+    git(&writer, &["commit", "-qam", "Replace the tested commit"]);
+    let after = git(&writer, &["rev-parse", "HEAD"]);
+    git(&writer, &["push", "-q", "origin", "main"]);
+
+    let stopped = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert_eq!(stopped.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains(&format!("stopped: main moved to {} (Replace the tested commit); run again on it", &after[..8])), "{stderr}");
+
+    let refused = edition(&work, &["run", "--", "echo", "should not run"]);
+    assert_eq!(refused.code, 1, "{}", refused.all());
+    assert!(refused.stdout.is_empty());
+    assert!(refused.stderr.contains(&format!("main is at {} now; this checkout is {}, which it replaced", &after[..8], &before[..8])), "{}", refused.stderr);
+}
+
+#[test]
 fn cut_rc_and_tag_follow_the_line_model() {
     let (_root, work) = project("cut", BASE_CONFIG, "0.6.0-dev");
 
