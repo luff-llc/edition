@@ -39,6 +39,26 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
     assert_eq!(refused.code, 1, "{}", refused.all());
     assert!(refused.stdout.is_empty());
     assert!(refused.stderr.contains(&format!("main is at {} now; this checkout is {}, which it replaced", &after[..8], &before[..8])), "{}", refused.stderr);
+
+    let mut interrupted = Command::new(env!("CARGO_BIN_EXE_edition"))
+        .current_dir(&writer)
+        .args(["run", "--", "sh", "-c", "trap '' TERM; echo \"$$\"; exec sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = String::new();
+    BufReader::new(interrupted.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+    let pid = pid.trim();
+    assert!(pid.parse::<u32>().is_ok_and(|pid| pid > 1), "expected the running command's PID, got {pid:?}");
+    assert!(Command::new("kill").args(["-TERM", &interrupted.id().to_string()]).status().unwrap().success());
+    let exit = interrupted.wait().unwrap();
+    let alive = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
+    if alive {
+        let _ = Command::new("kill").args(["-KILL", pid]).status();
+    }
+    assert_eq!(exit.code(), Some(143));
+    assert!(!alive, "command {pid} survived SIGTERM to Edition");
 }
 
 #[test]

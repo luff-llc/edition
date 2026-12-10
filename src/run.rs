@@ -6,12 +6,41 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
 const GRACE: Duration = Duration::from_secs(10);
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+static INTERRUPTION: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn remember_interruption(signal: i32) {
+    let _ = INTERRUPTION.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+fn catch_interruptions() -> Result<(), String> {
+    extern "C" {
+        #[link_name = "signal"]
+        fn set_handler(signal: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    for signal in [SIGTERM, SIGINT, SIGHUP] {
+        // SAFETY: the handler has the C ABI and performs only a lock-free atomic operation.
+        if unsafe { set_handler(signal, remember_interruption) } == usize::MAX {
+            return Err(format!("cannot handle signal {signal}: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+fn interruption_exit() -> Option<i32> {
+    let signal = INTERRUPTION.load(Ordering::Relaxed);
+    (signal != 0).then_some(128 + signal)
+}
 
 #[derive(Deserialize, Serialize)]
 struct RunRecord {
@@ -102,6 +131,10 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
     }
 
     let path = record_path(&config.root, &git, &head)?;
+    catch_interruptions()?;
+    if let Some(code) = interruption_exit() {
+        return Ok(code);
+    }
     let started = crate::util::now_utc();
     let start = Instant::now();
     let mut child = Command::new(&command[0])
@@ -118,6 +151,10 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
     let mut read: Option<mpsc::Receiver<Result<Option<String>, String>>> = None;
     let mut warned = false;
     let (exit, stopped) = loop {
+        if let Some(code) = interruption_exit() {
+            end_group(&mut child)?;
+            break (Some(code), None);
+        }
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
             break (Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))), None);
         }
@@ -158,19 +195,27 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
         }
         thread::sleep(TICK);
     };
+    let interrupted = interruption_exit();
     let run = RunRecord {
         line,
         commit: head,
         argv: command.to_vec(),
         started,
         seconds: start.elapsed().as_secs_f64(),
-        exit,
-        stopped,
+        exit: interrupted.or(exit),
+        stopped: stopped.filter(|_| interrupted.is_none()),
     };
     let text = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     // The run may have changed its checkout. Recheck the ignored path and private directories.
-    record_path(&config.root, &git, &run.commit)?;
-    crate::steps::write_private(&path, &format!("{text}\n"))?;
+    let saved = record_path(&config.root, &git, &run.commit)
+        .and_then(|_| crate::steps::write_private(&path, &format!("{text}\n")));
+    if let Some(code) = interruption_exit() {
+        if let Err(error) = saved {
+            crate::warn!("edition: could not save the interrupted run: {error}");
+        }
+        return Ok(code);
+    }
+    saved?;
     Ok(exit.unwrap_or(3))
 }
 
@@ -205,14 +250,14 @@ fn read_subject(git: Git, url: String, tip: String) -> mpsc::Receiver<String> {
 
 fn end_group(child: &mut Child) -> Result<(), String> {
     let group = -(child.id() as i32);
-    signal(group, 15);
+    signal(group, SIGTERM);
     let started = Instant::now();
     loop {
         if child.try_wait().map_err(|err| err.to_string())?.is_some() && !signal(group, 0) {
             return Ok(());
         }
         if started.elapsed() >= GRACE {
-            signal(group, 9);
+            signal(group, SIGKILL);
             return child.wait().map(|_| ()).map_err(|err| err.to_string());
         }
         thread::sleep(TICK);
