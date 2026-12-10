@@ -413,6 +413,12 @@ pub struct VerifyCfg {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ReleaseCfg {
+    pub check: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub product: String,
     #[serde(default = "d_remote")]
@@ -451,6 +457,7 @@ pub struct Config {
     #[serde(default)]
     pub channels: BTreeMap<String, Channel>,
     pub concordance: Option<ConcordanceCfg>,
+    pub release: Option<ReleaseCfg>,
     #[serde(default)]
     pub verify: VerifyCfg,
     #[serde(default)]
@@ -813,6 +820,11 @@ impl Loaded {
         }
         if c.product.trim().is_empty() {
             errs.push("product must not be empty".into());
+        }
+        if let Some(check) = c.release.as_ref().and_then(|release| release.check.as_ref()) {
+            if check.first().is_none_or(String::is_empty) || check.iter().any(|arg| arg.contains('\0')) {
+                errs.push("release.check must be an argument list starting with a command".into());
+            }
         }
         for vf in &c.version_files {
             if let Err(e) = FilePattern::parse(&vf.pattern, &["version"]) {

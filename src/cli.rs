@@ -26,6 +26,7 @@ USAGE
                                          a release superseded within days of its tag
   edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]
                                          run while the checkout is the remote line's tip
+  edition check                          run [release] check on the current line
   edition ledger [--channel C]           print the ledger (from the ledger branch)
   edition ledger migrate                 move an in-tree ledger file to the ledger branch
   edition ledger reconcile [--abandon]   publish outcomes a crash or outage left unpublished
@@ -167,11 +168,21 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         };
     }
     let git = Git::with_env(&l.root, &l.run_path(), &l.cfg.run.tool_env);
-    if o.pos.first().is_some_and(|cmd| cmd == "run") {
-        if o.pos.len() != 1 || o.run_command.is_empty() {
-            return Err("usage: edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into());
-        }
-        let result = crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), &o.run_command);
+    if let Some("run" | "check") = o.pos.first().map(String::as_str) {
+        let command = if o.pos == ["check"] {
+            match l.cfg.release.as_ref().and_then(|release| release.check.as_deref()) {
+                Some(check) => check,
+                None => {
+                    crate::warn!("edition: configure [release] check in edition.toml first");
+                    return Ok(1);
+                }
+            }
+        } else if o.pos == ["run"] && !o.run_command.is_empty() {
+            &o.run_command
+        } else {
+            return Err("usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into());
+        };
+        let result = crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command);
         return Ok(result.unwrap_or_else(|reason| {
             crate::warn!("edition: {}", crate::util::redact(&reason));
             1

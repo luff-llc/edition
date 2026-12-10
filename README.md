@@ -62,6 +62,7 @@ edition status                         # lines, tags, what each channel and plat
 edition plan 0.6.0                     # what the release needs; what is still in flight for 0.6
 edition verify --online                # every invariant; exit 1 on an error
 edition run --line release/0.6 -- cargo test --locked
+edition check                         # run the repository's configured release check
 
 edition deploy staging-home main       # dry run: prints the plan and a receipt
 edition deploy staging-home main --apply --confirm <receipt>
@@ -102,6 +103,11 @@ a detached HEAD, supply `--line`. Edition checks the tip every 60 seconds by def
 and stops the command's process group if the line moves. It passes `EDITION_RUN_LINE`
 and `EDITION_RUN_COMMIT` to the command, which otherwise inherits your environment.
 If the remote becomes unreadable during a run, Edition warns once and keeps checking.
+Commands run from the repository root and write their outcome under `.edition/runs/`.
+
+Set `[release] check = ["cargo", "test"]` in `edition.toml` to make `edition check` run
+that command on the current line. Release tag plans show the passing check and require
+its record for the configured command at the current release-line tip.
 
 Configured commands run with a cleared environment (`PATH`, `HOME`, `LANG`, `TMPDIR`
 and the variables a channel declares), so a deploy script that needs a credential must

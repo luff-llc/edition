@@ -1,6 +1,9 @@
 # Edition releases itself with Edition.
 product = "edition"
 
+[release]
+check = ["cargo", "test"]
+
 [[version_files]]
 path = "Cargo.toml"
 after = "[package]"

@@ -1,7 +1,10 @@
 use crate::config::Loaded;
 use crate::git::{Git, Refs};
 use crate::policy::RemoteView;
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::thread;
@@ -9,6 +12,68 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
 const GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize, Serialize)]
+struct RunRecord {
+    line: String,
+    commit: String,
+    argv: Vec<String>,
+    started: String,
+    seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<String>,
+}
+
+const RUNS_DIR: &str = ".edition/runs";
+
+fn record_name(commit: &str) -> String {
+    format!("{RUNS_DIR}/{commit}.json")
+}
+
+fn record_path(root: &Path, git: &Git, commit: &str) -> Result<PathBuf, String> {
+    let state = root.join(".edition");
+    crate::steps::ensure_private_dir(&state)?;
+    let name = record_name(commit);
+    let ignore = state.join(".gitignore");
+    if !git.ok(&["check-ignore", "-q", "--", &name])
+        && ignore.symlink_metadata().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        crate::steps::write_private(&ignore, "*\n")?;
+    }
+    if !git.ok(&["check-ignore", "-q", "--", &name]) || git.is_tracked(&name) {
+        return Err(format!("{name} must be ignored by git; add /{RUNS_DIR}/ to .gitignore"));
+    }
+    crate::steps::ensure_private_dir(&root.join(RUNS_DIR))?;
+    let path = root.join(&name);
+    if path.symlink_metadata().is_ok() {
+        crate::safefs::checked(root, &name)?;
+    }
+    Ok(path)
+}
+
+/// Returns the start time of the passing check for this exact branch, commit and argv.
+pub fn passing_check(root: &Path, git: &Git, line: &str, commit: &str, expected: &[String]) -> Option<String> {
+    let name = record_name(commit);
+    let path = crate::safefs::checked(root, &name).ok()?;
+    let uid = crate::config::current_uid().ok()?;
+    for rel in [".edition", RUNS_DIR] {
+        crate::steps::ensure_private_dir(&root.join(rel)).ok()?;
+    }
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != uid
+        || meta.permissions().mode() & 0o077 != 0
+        || !git.ok(&["check-ignore", "-q", "--", &name])
+    {
+        return None;
+    }
+    let raw = crate::safefs::read(root, &name).ok()?;
+    let run: RunRecord = serde_json::from_str(&raw).ok()?;
+    (run.line == line && run.commit == commit && run.argv == expected && run.exit == Some(0) && run.stopped.is_none())
+        .then_some(run.started)
+}
 
 pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, command: &[String]) -> Result<i32, String> {
     let head = git.resolve("HEAD").ok_or("cannot resolve HEAD")?;
@@ -36,8 +101,12 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
         return Err(format!("{line} is at {} and this checkout has tracked changes. Commit and push them or restore the tracked tree and run again.", &head[..8]));
     }
 
+    let path = record_path(&config.root, &git, &head)?;
+    let started = crate::util::now_utc();
+    let start = Instant::now();
     let mut child = Command::new(&command[0])
         .args(&command[1..])
+        .current_dir(&config.root)
         .env("EDITION_RUN_LINE", format!("{product}:{line}"))
         .env("EDITION_RUN_COMMIT", &head)
         .process_group(0)
@@ -48,25 +117,25 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
     let mut last_read = Instant::now();
     let mut read: Option<mpsc::Receiver<Result<Option<String>, String>>> = None;
     let mut warned = false;
-    loop {
+    let (exit, stopped) = loop {
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
-            return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+            break (Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))), None);
         }
         if let Some(result) = read.as_ref().and_then(|rx| rx.try_recv().ok()) {
             read = None;
             match result {
                 Ok(Some(tip)) if tip != head => {
-                    let subject = read_subject(git, view.fetch_url, tip.clone());
+                    let subject = read_subject(git.clone(), view.fetch_url, tip.clone());
                     end_group(&mut child)?;
                     let subject =
                         subject.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| "subject unavailable".into());
                     crate::warn!("stopped: {line} moved to {} ({subject}); run again on it", &tip[..8]);
-                    return Ok(3);
+                    break (None, Some(format!("stopped: superseded by {tip}")));
                 }
                 Ok(None) => {
                     end_group(&mut child)?;
                     crate::warn!("stopped: {line} was removed from {remote}; restore it and run again");
-                    return Ok(3);
+                    break (None, Some(format!("stopped: {line} was removed from {remote}")));
                 }
                 Err(reason) if !warned => {
                     crate::warn!("edition: cannot read {line} from {remote}; continuing: {reason}");
@@ -88,7 +157,21 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
             read = Some(rx);
         }
         thread::sleep(TICK);
-    }
+    };
+    let run = RunRecord {
+        line,
+        commit: head,
+        argv: command.to_vec(),
+        started,
+        seconds: start.elapsed().as_secs_f64(),
+        exit,
+        stopped,
+    };
+    let text = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
+    // The run may have changed its checkout. Recheck the ignored path and private directories.
+    record_path(&config.root, &git, &run.commit)?;
+    crate::steps::write_private(&path, &format!("{text}\n"))?;
+    Ok(exit.unwrap_or(3))
 }
 
 fn resolve_line(git: &Git, name: Option<String>, heads: &Refs, remote: &str, head: &str) -> Result<String, String> {

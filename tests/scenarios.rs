@@ -42,6 +42,35 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
 }
 
 #[test]
+fn a_release_tag_requires_a_passing_edition_check() {
+    let config = format!("{BASE_CONFIG}\n[release]\ncheck = [\"true\"]\n");
+    let (_root, work) = project("release-check", &config, "0.6.0-dev");
+    let commit = line_with_version(&work, "0.6", "0.6.0");
+
+    let refused = edition(&work, &["tag", "0.6.0"]);
+    assert_eq!(refused.code, 1, "{}", refused.all());
+    assert!(refused.stderr.contains("no passing `edition check` on"), "{}", refused.stderr);
+
+    git(&work, &["checkout", "-q", "release/0.6"]);
+    let check = edition(&work, &["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    let path = format!(".edition/runs/{commit}.json");
+    let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join(&path)).unwrap()).unwrap();
+    assert_eq!(record["line"], "release/0.6");
+    assert_eq!(record["commit"], commit);
+    assert_eq!(record["argv"], serde_json::json!(["true"]));
+    assert_eq!(record["exit"], 0);
+    assert_eq!(git(&work, &["check-ignore", "--", &path]), path);
+
+    let plan = edition(&work, &["tag", "0.6.0"]);
+    assert_eq!(plan.code, 0, "{}", plan.all());
+    assert!(plan.stdout.contains("edition check passed on"), "{}", plan.stdout);
+    let tagged = edition(&work, &["tag", "0.6.0", "--apply", "--confirm", &plan.receipt()]);
+    assert_eq!(tagged.code, 0, "{}", tagged.all());
+    assert!(git(&work, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.6.0^{}"));
+}
+
+#[test]
 fn cut_rc_and_tag_follow_the_line_model() {
     let (_root, work) = project("cut", BASE_CONFIG, "0.6.0-dev");
 
