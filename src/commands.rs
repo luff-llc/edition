@@ -939,6 +939,19 @@ struct TagParts {
     line_tip: String,
 }
 
+fn release_check(c: &Ctx, t: &TagParts, plan: &mut Plan, problems: &mut Vec<String>) {
+    let Some(argv) = c.l.cfg.release.as_ref().and_then(|release| release.check.as_deref()) else { return };
+    let passing = (t.commit == t.line_tip)
+        .then(|| crate::run::passing_check(&c.l.root, &c.git, &t.line_branch, &t.commit, argv))
+        .flatten();
+    if let Some(started) = passing {
+        plan.remarks.push(format!("edition check passed on {}", short(&t.commit)));
+        plan.fact("release-check", &format!("{} {started}", t.commit));
+    } else {
+        problems.push(format!("no passing `edition check` on {}; run it", short(&t.commit)));
+    }
+}
+
 fn tag_parts(c: &Ctx, view: &RemoteView, version: &str, pre: bool, problems: &mut Vec<String>) -> Option<TagParts> {
     let l = &c.l;
     let v = match Version::parse(version) {
@@ -1043,6 +1056,7 @@ fn tag_plan(c: &Ctx, version: &str, pre: bool) -> Res {
     let Some(t) = tag_parts(c, &view, version, pre, &mut problems) else { return refuse(&problems) };
     let title = format!("{} {} at {}", if pre { "Pre-release" } else { "Release" }, t.name, short(&t.commit));
     let mut plan = Plan::new(&title, &c.l.cfg.remote);
+    release_check(c, &t, &mut plan, &mut problems);
     if let Err(e) = c.bind(&mut plan, &view) {
         return refuse(&[e]);
     }
@@ -1120,6 +1134,7 @@ pub fn hotfix_finish(c: &Ctx, version: &str) -> Res {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
     };
     let mut plan = Plan::new(&format!("Finish hotfix {} at {}", t.name, short(&t.commit)), &l.cfg.remote);
+    release_check(c, &t, &mut plan, &mut problems);
     if let Err(e) = c.bind(&mut plan, &view) {
         return refuse(&[e]);
     }

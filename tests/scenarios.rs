@@ -5,6 +5,92 @@ use common::*;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (root, work) = project("stale-run", BASE_CONFIG, "0.6.0-dev");
+    let before = git(&work, &["rev-parse", "HEAD"]);
+    let writer = other_clone(&root, "writer");
+    git(&writer, &["checkout", "-q", "-B", "main", "origin/main"]);
+    let mut run = Command::new(env!("CARGO_BIN_EXE_edition"));
+    let mut child = run.current_dir(&work)
+        .args(["run", "--every", "1", "--", "sh", "-c", "echo \"$EDITION_RUN_LINE $EDITION_RUN_COMMIT\"; exec sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut started = String::new();
+    stdout.read_line(&mut started).unwrap();
+    assert_eq!(started.trim(), format!("lib:main {before}"));
+
+    write(&writer, "Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.6.1-dev\"\n");
+    git(&writer, &["commit", "-qam", "Replace the tested commit"]);
+    let after = git(&writer, &["rev-parse", "HEAD"]);
+    git(&writer, &["push", "-q", "origin", "main"]);
+
+    let stopped = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert_eq!(stopped.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains(&format!("stopped: main moved to {} (Replace the tested commit); run again on it", &after[..8])), "{stderr}");
+
+    let refused = edition(&work, &["run", "--", "echo", "should not run"]);
+    assert_eq!(refused.code, 1, "{}", refused.all());
+    assert!(refused.stdout.is_empty());
+    assert!(refused.stderr.contains(&format!("main is at {} now; this checkout is {}, which it replaced", &after[..8], &before[..8])), "{}", refused.stderr);
+
+    let mut interrupted = Command::new(env!("CARGO_BIN_EXE_edition"))
+        .current_dir(&writer)
+        .args(["run", "--", "sh", "-c", "trap '' TERM; echo \"$$\"; exec sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = String::new();
+    BufReader::new(interrupted.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+    let pid = pid.trim();
+    assert!(pid.parse::<u32>().is_ok_and(|pid| pid > 1), "expected the running command's PID, got {pid:?}");
+    assert!(Command::new("kill").args(["-TERM", &interrupted.id().to_string()]).status().unwrap().success());
+    let exit = interrupted.wait().unwrap();
+    let alive = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
+    if alive {
+        let _ = Command::new("kill").args(["-KILL", pid]).status();
+    }
+    assert_eq!(exit.code(), Some(143));
+    assert!(!alive, "command {pid} survived SIGTERM to Edition");
+}
+
+#[test]
+fn a_release_tag_requires_a_passing_edition_check() {
+    let config = format!("{BASE_CONFIG}\n[release]\ncheck = [\"true\"]\n");
+    let (_root, work) = project("release-check", &config, "0.6.0-dev");
+    let commit = line_with_version(&work, "0.6", "0.6.0");
+
+    let refused = edition(&work, &["tag", "0.6.0"]);
+    assert_eq!(refused.code, 1, "{}", refused.all());
+    assert!(refused.stderr.contains("no passing `edition check` on"), "{}", refused.stderr);
+
+    git(&work, &["checkout", "-q", "release/0.6"]);
+    let check = edition(&work, &["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    let path = format!(".edition/runs/{commit}.json");
+    let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join(&path)).unwrap()).unwrap();
+    assert_eq!(record["line"], "release/0.6");
+    assert_eq!(record["commit"], commit);
+    assert_eq!(record["argv"], serde_json::json!(["true"]));
+    assert_eq!(record["exit"], 0);
+    assert_eq!(git(&work, &["check-ignore", "--", &path]), path);
+
+    let plan = edition(&work, &["tag", "0.6.0"]);
+    assert_eq!(plan.code, 0, "{}", plan.all());
+    assert!(plan.stdout.contains("edition check passed on"), "{}", plan.stdout);
+    let tagged = edition(&work, &["tag", "0.6.0", "--apply", "--confirm", &plan.receipt()]);
+    assert_eq!(tagged.code, 0, "{}", tagged.all());
+    assert!(git(&work, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.6.0^{}"));
+}
+
+#[test]
 fn cut_rc_and_tag_follow_the_line_model() {
     let (_root, work) = project("cut", BASE_CONFIG, "0.6.0-dev");
 

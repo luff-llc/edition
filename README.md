@@ -61,6 +61,8 @@ for a release line.
 edition status                         # lines, tags, what each channel and platform holds
 edition plan 0.6.0                     # what the release needs; what is still in flight for 0.6
 edition verify --online                # every invariant; exit 1 on an error
+edition run --line release/0.6 -- cargo test --locked
+edition check                         # run the repository's configured release check
 
 edition deploy staging-home main       # dry run: prints the plan and a receipt
 edition deploy staging-home main --apply --confirm <receipt>
@@ -95,6 +97,18 @@ Every plan with outward steps refuses to run from a dirty tree or a detached HEA
 while the remote cannot be read. Read-only commands work offline and say the remote
 state is unverified.
 
+`edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]` requires a clean
+tracked checkout at the live remote tip. It uses the current branch by default. On
+a detached HEAD, supply `--line`. Edition checks the tip every 60 seconds by default
+and stops the command's process group if the line moves. It passes `EDITION_RUN_LINE`
+and `EDITION_RUN_COMMIT` to the command, which otherwise inherits your environment.
+If the remote becomes unreadable during a run, Edition warns once and keeps checking.
+Commands run from the repository root and write their outcome under `.edition/runs/`.
+
+Set `[release] check = ["cargo", "test"]` in `edition.toml` to make `edition check` run
+that command on the current line. Release tag plans show the passing check and require
+its record for the configured command at the current release-line tip.
+
 Configured commands run with a cleared environment (`PATH`, `HOME`, `LANG`, `TMPDIR`
 and the variables a channel declares), so a deploy script that needs a credential must
 declare it, and must deploy the commit SHA it is given. Edition's own git and gh calls
@@ -105,7 +119,8 @@ git-ignored `.edition/local.toml` (`[run] path_prepend`, `path_append`), under t
 directory rules, and are shown in every plan.
 
 Exit codes: `0` success or a printed dry run, `1` refused or a failed step, `2` usage,
-configuration or receipt error.
+configuration or receipt error, `3` if `edition run` stopped because the line moved.
+Otherwise `edition run` returns the command's exit code.
 
 ## Configuration
 

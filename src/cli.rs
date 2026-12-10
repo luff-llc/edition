@@ -24,6 +24,9 @@ USAGE
   edition hooks install                  install the pre-push hook that runs check-push
   edition verify [--online]              check every invariant (exit 1 on error); warns about
                                          a release superseded within days of its tag
+  edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]
+                                         run while the checkout is the remote line's tip
+  edition check                          run [release] check on the current line
   edition ledger [--channel C]           print the ledger (from the ledger branch)
   edition ledger migrate                 move an in-tree ledger file to the ledger branch
   edition ledger reconcile [--abandon]   publish outcomes a crash or outage left unpublished
@@ -70,6 +73,9 @@ struct Opts {
     allow_in_flight: Vec<String>,
     abandon: bool,
     pos: Vec<String>,
+    run_line: Option<String>,
+    run_every: Option<u64>,
+    run_command: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -98,6 +104,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--allow-finding" => o.allow_findings.push(val(a)?),
             "--allow-in-flight" => o.allow_in_flight.push(val(a)?),
             "--abandon" => o.abandon = true,
+            "--line" if o.pos == ["run"] => o.run_line = Some(val(a)?),
+            "--every" if o.pos == ["run"] => {
+                o.run_every = Some(val(a)?.parse::<u64>().ok().filter(|&s| s > 0)
+                    .ok_or("--every needs a positive whole number of seconds")?);
+            }
+            "--" if o.pos == ["run"] => {
+                o.run_command.extend(it.cloned());
+                break;
+            }
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown option {s}")),
             s => o.pos.push(s.to_string()),
         }
@@ -110,7 +125,7 @@ pub fn run(args: &[String]) -> i32 {
         crate::say!("edition {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
         crate::say!("{USAGE}");
         return 0;
     }
@@ -153,6 +168,26 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         };
     }
     let git = Git::with_env(&l.root, &l.run_path(), &l.cfg.run.tool_env);
+    if let Some("run" | "check") = o.pos.first().map(String::as_str) {
+        let command = if o.pos == ["check"] {
+            match l.cfg.release.as_ref().and_then(|release| release.check.as_deref()) {
+                Some(check) => check,
+                None => {
+                    crate::warn!("edition: configure [release] check in edition.toml first");
+                    return Ok(1);
+                }
+            }
+        } else if o.pos == ["run"] && !o.run_command.is_empty() {
+            &o.run_command
+        } else {
+            return Err("usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into());
+        };
+        let result = crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command);
+        return Ok(result.unwrap_or_else(|reason| {
+            crate::warn!("edition: {}", crate::util::redact(&reason));
+            1
+        }));
+    }
     let by =
         o.by.clone()
             .or_else(|| std::env::var("EDITION_ACTOR").ok().filter(|s| !s.is_empty()))
