@@ -163,14 +163,24 @@ fn tag_versions(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
         return;
     }
     let since = l.cfg.verify.tags_since.as_deref().and_then(|s| Version::parse(s).ok());
-    let tags = view.remote_tags.clone().unwrap_or_else(|| view.local_tags.clone());
+    let tags = view.remote_tags.as_ref().unwrap_or(&view.local_tags);
+    let mut frozen = l.cfg.verify.frozen_tags.clone();
+    let mut latest_final = None;
+    let mut latest_frozen = None;
     let mut checked = 0;
-    for (name, commit) in &tags {
+    for (name, commit) in tags {
         let Some((ver, n)) = policy::classify_tag(&l.final_tag, &l.pre_tag, name) else { continue };
-        if since.as_ref().is_some_and(|s| ver < *s) {
+        let pin = frozen.remove(name);
+        if pin.is_none() && since.as_ref().is_some_and(|s| ver < *s) {
             continue;
         }
-        if git.resolve(commit).is_none() {
+        let fetched = git.resolve(commit).is_some();
+        if let Some(pin) = &pin {
+            if &pin.commit != commit || !fetched {
+                r.errors.push(format!("tag {name} must be at fetched commit {}", pin.commit));
+                continue;
+            }
+        } else if !fetched {
             r.warnings.push(format!("tag {name} is on the remote but its commit is not fetched here"));
             continue;
         }
@@ -178,10 +188,21 @@ fn tag_versions(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
             Some(n) if l.cfg.tags.prerelease_files == "full" => format!("{ver}-rc.{n}"),
             _ => ver.to_string(),
         };
-        checked += 1;
         match policy::agreed_version(l, git, Some(commit)) {
-            Ok(Some(v)) if v == want => {}
-            Ok(Some(v)) => r.errors.push(format!("tag {name} carries version {v}, expected {want}")),
+            Ok(Some(v)) => {
+                let expected = pin.as_ref().map_or(&want, |p| &p.version);
+                if &v != expected {
+                    r.errors.push(format!("tag {name} carries version {v}, expected {expected}"));
+                } else if pin.is_some() {
+                    latest_frozen = latest_frozen.max(Some(ver.clone()));
+                    r.warnings.push(format!("tag {name} at {commit} is frozen with version {v}, expected {want}"));
+                } else {
+                    checked += 1;
+                    if n.is_none() {
+                        latest_final = latest_final.max(Some(ver.clone()));
+                    }
+                }
+            }
             Ok(None) => {}
             Err(e) => r.errors.push(format!("tag {name}: {e}")),
         }
@@ -191,6 +212,14 @@ fn tag_versions(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
                 r.warnings.push(format!("tag {name} is not on {}/{line}", view.remote));
             }
         }
+    }
+    if let Some(version) = latest_frozen {
+        if latest_final.is_none_or(|latest| latest <= version) {
+            r.errors.push(format!("tag for {version} requires a newer final release with matching version files. Fetch the release tags and their commits before verifying"));
+        }
+    }
+    for name in frozen.keys() {
+        r.errors.push(format!("tag {name} is declared frozen but is missing"));
     }
     if checked > 0 && r.errors.iter().all(|e| !e.starts_with("tag ")) {
         r.ok.push(format!("{checked} release tag(s) agree with the version files"));

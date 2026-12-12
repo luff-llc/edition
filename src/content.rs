@@ -5,7 +5,7 @@
 use crate::config::{glob_match, Loaded};
 use crate::git::Git;
 use crate::verify::Report;
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Read};
 
 /// A deny pattern: literal text where `<word>` matches one run of `[A-Za-z0-9._-]`.
 #[derive(Clone, Debug)]
@@ -232,8 +232,12 @@ impl Scanner {
                 }
                 continue;
             }
-            let bytes = match std::fs::read(l.root.join(path)) {
-                Ok(b) => b,
+            // Read one extra byte to detect overflow even if a tracked file grows during the scan.
+            let mut bytes = Vec::new();
+            match std::fs::File::open(l.root.join(path))
+                .and_then(|f| f.take(MAX_SCAN_BYTES as u64 + 1).read_to_end(&mut bytes))
+            {
+                Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("content scan failed: cannot read {path}: {e}")),
             };
@@ -257,8 +261,8 @@ impl Scanner {
 /// The pattern name of findings for content that could not be scanned.
 pub const UNSCANNED: &str = "unscanned";
 
-/// Files above this size are reported as unscanned rather than read.
-pub const MAX_SCAN_BYTES: usize = 4_000_000;
+/// Larger tracked files are reported as unscanned. Leave room for generated conformance data.
+pub const MAX_SCAN_BYTES: usize = 16_000_000;
 
 fn summarize(found: &[Finding], limit: usize) -> String {
     found

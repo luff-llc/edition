@@ -406,9 +406,19 @@ pub struct ReceiptCfg {
 pub struct VerifyCfg {
     /// Tags older than this version are not checked against version files.
     pub tags_since: Option<String>,
+    /// Existing final tags whose files still carry the development suffix. Used only by verify.
+    #[serde(default)]
+    pub frozen_tags: BTreeMap<String, FrozenTag>,
     /// A release superseded by the next patch on its line within this many days of its
     /// tag is reported as a warning (default 7; 0 turns the check off).
     pub superseded_days: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenTag {
+    pub commit: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -992,6 +1002,20 @@ impl Loaded {
         }
         if !matches!(c.content.action.as_str(), "report" | "block") {
             errs.push("content.action must be `report` or `block`".into());
+        }
+        for (name, pin) in &c.verify.frozen_tags {
+            let Some((v, None)) = crate::policy::classify_tag(&self.final_tag, &self.pre_tag, name) else {
+                errs.push(format!("verify.frozen_tags: {name} must be a final release tag"));
+                continue;
+            };
+            // The development suffix in use now may differ from the one in the frozen tree.
+            let historical =
+                crate::version::Version::parse(&pin.version).is_ok_and(|old| !old.is_final() && old.base() == v);
+            if !crate::util::valid_commit(&pin.commit) || !historical || c.version_files.is_empty() {
+                errs.push(format!(
+                    "verify.frozen_tags: {name} requires a full commit, a pre-release of {v} and version_files"
+                ));
+            }
         }
         if let Some(t) = &c.verify.tags_since {
             if let Err(e) = crate::version::Version::parse(t) {

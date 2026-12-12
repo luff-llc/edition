@@ -665,6 +665,12 @@ fn the_scanner_fails_closed() {
     assert_eq!(v2.code, 1);
     assert!(v2.stdout.contains("big.md [unscanned] larger than the scan limit"), "{}", v2.stdout);
 
+    // Large text still gets the full scan, including a match beyond the old 4 MB limit.
+    write(&work, "big.md", &format!("{}\n{}", "a".repeat(4_000_000), note_text()));
+    let text = scanner.scan_tree(&loaded, &g).expect("scan");
+    assert!(text.iter().any(|finding| finding.place == "big.md:2"), "{text:?}");
+    write(&work, "big.md", &big);
+
     // An exempt path is the explicit way to accept such files.
     let cfg = std::fs::read_to_string(work.join("edition.toml"))
         .expect("cfg")
