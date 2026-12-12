@@ -5,7 +5,7 @@ use common::*;
 use std::path::{Path, PathBuf};
 
 #[test]
-fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
+fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() -> std::io::Result<()> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
@@ -14,15 +14,24 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
     let writer = other_clone(&root, "writer");
     git(&writer, &["checkout", "-q", "-B", "main", "origin/main"]);
     let mut run = Command::new(env!("CARGO_BIN_EXE_edition"));
-    let mut child = run.current_dir(&work)
-        .args(["run", "--every", "1", "--", "sh", "-c", "echo \"$EDITION_RUN_LINE $EDITION_RUN_COMMIT\"; exec sleep 30"])
+    let mut child = run
+        .current_dir(&work)
+        .args([
+            "run",
+            "--every",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$EDITION_RUN_LINE $EDITION_RUN_COMMIT\"; exec sleep 30",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        .spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped output"));
     let mut started = String::new();
-    stdout.read_line(&mut started).unwrap();
+    stdout.read_line(&mut started)?;
     assert_eq!(started.trim(), format!("lib:main {before}"));
 
     write(&writer, "Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.6.1-dev\"\n");
@@ -30,39 +39,51 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() {
     let after = git(&writer, &["rev-parse", "HEAD"]);
     git(&writer, &["push", "-q", "origin", "main"]);
 
-    let stopped = child.wait_with_output().unwrap();
+    let stopped = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&stopped.stderr);
     assert_eq!(stopped.status.code(), Some(3), "{stderr}");
-    assert!(stderr.contains(&format!("stopped: main moved to {} (Replace the tested commit); run again on it", &after[..8])), "{stderr}");
+    assert!(
+        stderr
+            .contains(&format!("stopped: main moved to {} (Replace the tested commit); run again on it", &after[..8])),
+        "{stderr}"
+    );
 
     let refused = edition(&work, &["run", "--", "echo", "should not run"]);
     assert_eq!(refused.code, 1, "{}", refused.all());
     assert!(refused.stdout.is_empty());
-    assert!(refused.stderr.contains(&format!("main is at {} now; this checkout is {}, which it replaced", &after[..8], &before[..8])), "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains(&format!(
+            "main is at {} now; this checkout is {}, which it replaced",
+            &after[..8],
+            &before[..8]
+        )),
+        "{}",
+        refused.stderr
+    );
 
     let mut interrupted = Command::new(env!("CARGO_BIN_EXE_edition"))
         .current_dir(&writer)
         .args(["run", "--", "sh", "-c", "trap '' TERM; echo \"$$\"; exec sleep 30"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn()?;
     let mut pid = String::new();
-    BufReader::new(interrupted.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+    BufReader::new(interrupted.stdout.take().expect("piped output")).read_line(&mut pid)?;
     let pid = pid.trim();
     assert!(pid.parse::<u32>().is_ok_and(|pid| pid > 1), "expected the running command's PID, got {pid:?}");
-    assert!(Command::new("kill").args(["-TERM", &interrupted.id().to_string()]).status().unwrap().success());
-    let exit = interrupted.wait().unwrap();
-    let alive = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(Command::new("kill").args(["-TERM", &interrupted.id().to_string()]).status()?.success());
+    let exit = interrupted.wait()?;
+    let alive = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status()?.success();
     if alive {
         let _ = Command::new("kill").args(["-KILL", pid]).status();
     }
     assert_eq!(exit.code(), Some(143));
     assert!(!alive, "command {pid} survived SIGTERM to Edition");
+    Ok(())
 }
 
 #[test]
-fn a_release_tag_requires_a_passing_edition_check() {
+fn a_release_tag_requires_a_passing_edition_check() -> std::io::Result<()> {
     let config = format!("{BASE_CONFIG}\n[release]\ncheck = [\"true\"]\n");
     let (_root, work) = project("release-check", &config, "0.6.0-dev");
     let commit = line_with_version(&work, "0.6", "0.6.0");
@@ -75,7 +96,7 @@ fn a_release_tag_requires_a_passing_edition_check() {
     let check = edition(&work, &["check"]);
     assert_eq!(check.code, 0, "{}", check.all());
     let path = format!(".edition/runs/{commit}.json");
-    let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join(&path)).unwrap()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join(&path))?)?;
     assert_eq!(record["line"], "release/0.6");
     assert_eq!(record["commit"], commit);
     assert_eq!(record["argv"], serde_json::json!(["true"]));
@@ -88,6 +109,7 @@ fn a_release_tag_requires_a_passing_edition_check() {
     let tagged = edition(&work, &["tag", "0.6.0", "--apply", "--confirm", &plan.receipt()]);
     assert_eq!(tagged.code, 0, "{}", tagged.all());
     assert!(git(&work, &["ls-remote", "--tags", "origin"]).contains("refs/tags/v0.6.0^{}"));
+    Ok(())
 }
 
 #[test]
@@ -448,6 +470,42 @@ fn tags_must_agree_with_version_files_and_main_builds_as_dev() {
     let v2 = edition(&work, &["verify"]);
     assert_eq!(v2.code, 1);
     assert!(v2.stdout.contains("version files disagree"), "{}", v2.stdout);
+}
+
+#[test]
+fn only_the_declared_historical_tag_and_files_can_be_frozen() {
+    let (_root, work) = project("frozen-tag", BASE_CONFIG, "0.6.0-dev");
+    let old = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "-a", "v0.6.0", "-m", "Already shipped"]);
+    let pin = format!(
+        r#"{BASE_CONFIG}
+[verify.frozen_tags."v0.6.0"]
+commit = "{old}"
+version = "0.6.0-dev"
+"#
+    );
+    write(&work, "edition.toml", &pin);
+    let latest = edition(&work, &["verify"]);
+    assert_eq!(latest.code, 1, "{}", latest.all());
+    assert!(latest.stdout.contains("newer final release"), "{}", latest.all());
+
+    set_version(&work, "0.7.0");
+    let newer = commit_all(&work, "Next release");
+    git(&work, &["tag", "v0.7.0"]);
+    git(&work, &["push", "-q", "origin", "--tags"]);
+    let ok = edition(&work, &["verify", "--online"]);
+    assert_eq!(ok.code, 0, "{}", ok.all());
+    assert!(ok.stdout.contains(&format!("tag v0.6.0 at {old} is frozen with version 0.6.0-dev")));
+    assert!(ok.stdout.contains("1 release tag(s) agree"));
+
+    git(&work, &["tag", "-f", "v0.6.0", &newer]);
+    let moved = edition(&work, &["verify"]);
+    assert_eq!(moved.code, 1, "{}", moved.all());
+    assert!(moved.stdout.contains(&format!("must be at fetched commit {old}")));
+    write(&work, "edition.toml", &pin.replace(&old, &newer));
+    let wrong = edition(&work, &["verify"]);
+    assert_eq!(wrong.code, 1, "{}", wrong.all());
+    assert!(wrong.stdout.contains("carries version 0.7.0, expected 0.6.0-dev"));
 }
 
 #[test]

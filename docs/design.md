@@ -133,6 +133,12 @@ After the fact, `verify` warns about each final release that the next final rele
 its line superseded within `[verify] superseded_days` (default 7; 0 turns it off) of its
 tag, using the tag dates in the local clone.
 
+When a final tag already shipped with its development suffix, preserve its history. Under
+`[verify.frozen_tags."<tag>"]` record the full peeled `commit` and the exact file `version`
+including that suffix. Only `verify` reads those declarations. It warns on an exact match
+and requires a newer verified final release. A missing or moved tag, an unavailable commit
+or differing files still fail. Release, push and deployment rules stay unchanged.
+
 ### Tiers and channels
 
 A **channel** is a named place a build can go: a staging server, a production server,
@@ -541,7 +547,7 @@ exempt path is scanned in full) and merges as combined diffs (a line counts as a
 merge only when it is new against every parent).
 
 The scan fails closed: if git cannot produce the history, the plan, push or `verify`
-fails. Content it cannot read as text (binary files, and in the tree files over 4 MB) is
+fails. Content it cannot read as text (binary files, and in the tree files over 16 MB) is
 reported as an `unscanned` finding, which blocks like any other unless its path is listed
 in `[content] allow_paths` or it is allowed by id for one run.
 
@@ -626,6 +632,7 @@ offset. Edition never reads it back.
 | `[receipts] ttl_minutes` | receipt lifetime, 1 to 60 (default 30) |
 | `[check_tree] max_entries`, `max_file_bytes`, `max_total_bytes`, `max_listing_bytes` | limits on the tree checks run on (defaults 100 000 entries, 256 MiB, 2 GiB, 32 MiB of listing) |
 | `[verify] tags_since` | older tags are not checked against version files (nor for being superseded) |
+| `[verify.frozen_tags."<tag>"] commit, version` | preserve an exact historical tag that shipped with its development suffix |
 | `[verify] superseded_days` | warn about a release superseded by the next patch within this many days of its tag (default 7; 0 turns it off) |
 
 Placeholders in `run`, `probe`, `env`, `probe_env` and check commands, each a whole argument or value:
