@@ -215,7 +215,7 @@ fn tag_versions(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
     }
     if let Some(version) = latest_frozen {
         if latest_final.is_none_or(|latest| latest <= version) {
-            r.errors.push(format!("tag for {version} can only be frozen after verifying a newer final release"));
+            r.errors.push(format!("tag for {version} requires a newer final release with matching version files. Fetch the release tags and their commits before verifying"));
         }
     }
     for name in frozen.keys() {

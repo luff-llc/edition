@@ -475,13 +475,14 @@ fn tags_must_agree_with_version_files_and_main_builds_as_dev() {
 #[test]
 fn only_the_declared_historical_tag_and_files_can_be_frozen() {
     let (_root, work) = project("frozen-tag", BASE_CONFIG, "0.6.0-dev");
-    let old = git(&work, &["rev-parse", "HEAD"]);
+    set_version(&work, "0.6.0-nightly");
+    let old = commit_all(&work, "Historical build before the development suffix changed");
     git(&work, &["tag", "-a", "v0.6.0", "-m", "Already shipped"]);
     let pin = format!(
         r#"{BASE_CONFIG}
 [verify.frozen_tags."v0.6.0"]
 commit = "{old}"
-version = "0.6.0-dev"
+version = "0.6.0-nightly"
 "#
     );
     write(&work, "edition.toml", &pin);
@@ -495,7 +496,7 @@ version = "0.6.0-dev"
     git(&work, &["push", "-q", "origin", "--tags"]);
     let ok = edition(&work, &["verify", "--online"]);
     assert_eq!(ok.code, 0, "{}", ok.all());
-    assert!(ok.stdout.contains(&format!("tag v0.6.0 at {old} is frozen with version 0.6.0-dev")));
+    assert!(ok.stdout.contains(&format!("tag v0.6.0 at {old} is frozen with version 0.6.0-nightly")));
     assert!(ok.stdout.contains("1 release tag(s) agree"));
 
     git(&work, &["tag", "-f", "v0.6.0", &newer]);
@@ -505,7 +506,7 @@ version = "0.6.0-dev"
     write(&work, "edition.toml", &pin.replace(&old, &newer));
     let wrong = edition(&work, &["verify"]);
     assert_eq!(wrong.code, 1, "{}", wrong.all());
-    assert!(wrong.stdout.contains("carries version 0.7.0, expected 0.6.0-dev"));
+    assert!(wrong.stdout.contains("carries version 0.7.0, expected 0.6.0-nightly"));
 }
 
 #[test]

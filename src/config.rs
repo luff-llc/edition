@@ -1008,10 +1008,12 @@ impl Loaded {
                 errs.push(format!("verify.frozen_tags: {name} must be a final release tag"));
                 continue;
             };
-            let dev = format!("{v}-{}", c.lines.dev_suffix);
-            if !crate::util::valid_commit(&pin.commit) || pin.version != dev || c.version_files.is_empty() {
+            // The development suffix in use now may differ from the one in the frozen tree.
+            let historical =
+                crate::version::Version::parse(&pin.version).is_ok_and(|old| !old.is_final() && old.base() == v);
+            if !crate::util::valid_commit(&pin.commit) || !historical || c.version_files.is_empty() {
                 errs.push(format!(
-                    "verify.frozen_tags: {name} requires a full commit, version {dev} and version_files"
+                    "verify.frozen_tags: {name} requires a full commit, a pre-release of {v} and version_files"
                 ));
             }
         }
