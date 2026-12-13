@@ -715,6 +715,10 @@ pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<Ru
 
 /// Channel kinds that are review or testing tracks, where a release candidate may go.
 pub const REVIEW_KINDS: &[&str] = &["testflight", "play-testing", "store-review", "beta"];
+/// What `owner.pass` may copy in: variables that say who is calling (a session, a harness, a
+/// host, a terminal), never a credential, a loader or a shell setting.
+pub const OWNER_PASS_SUFFIXES: &[&str] =
+    &["_SESSION", "_SESSION_ID", "_THREAD_ID", "_CONVERSATION_ID", "_HARNESS", "_HOST", "_PANE", "SSH_TTY"];
 /// Stores take a submission and keep every one; they are not a service one owner changes.
 pub const STORE_KINDS: &[&str] = &["app-store", "play-production"];
 
@@ -992,9 +996,9 @@ impl Loaded {
                         let ok = v.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
                             && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
                             && !v.starts_with("EDITION_")
-                            && !matches!(v.as_str(), "PATH" | "HOME" | "LANG" | "TMPDIR");
+                            && OWNER_PASS_SUFFIXES.iter().any(|x| v.ends_with(x));
                         if !ok || ch.env.contains_key(v) {
-                            errs.push(format!("channel {name}: owner.pass `{v}` must be an upper-case variable name the channel does not set, not EDITION_* or a base variable"));
+                            errs.push(format!("channel {name}: owner.pass `{v}` must name who is calling (a variable ending in {}) that the channel does not set", OWNER_PASS_SUFFIXES.join(", ")));
                         }
                     }
                 }

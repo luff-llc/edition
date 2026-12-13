@@ -74,6 +74,8 @@ fn a_running_service_names_its_owner_check_or_why_it_needs_none() {
         ("owner-both", "owner = { run = [\"true\"], none = \"x\" }", "either `run` or `none"),
         ("owner-empty", "owner = { none = \" \" }", "owner.none says why"),
         ("owner-pass", "owner = { run = [\"true\"], pass = [\"PATH\"] }", "owner.pass `PATH`"),
+        ("owner-pass-loader", "owner = { run = [\"true\"], pass = [\"LD_PRELOAD\"] }", "owner.pass `LD_PRELOAD`"),
+        ("owner-pass-token", "owner = { run = [\"true\"], pass = [\"GITHUB_TOKEN\"] }", "owner.pass `GITHUB_TOKEN`"),
     ] {
         let cfg = BASE_CONFIG.replacen("owner = { none = \"a test fixture with one writer\" }", owner, 1);
         let (_r, work) = project(name, &cfg, "0.6.0-dev");
