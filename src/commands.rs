@@ -941,15 +941,47 @@ struct TagParts {
 
 fn release_check(c: &Ctx, t: &TagParts, plan: &mut Plan, problems: &mut Vec<String>) {
     let Some(argv) = c.l.cfg.release.as_ref().and_then(|release| release.check.as_deref()) else { return };
-    let passing = (t.commit == t.line_tip)
-        .then(|| crate::run::passing_check(&c.l.root, &c.git, &t.line_branch, &t.commit, argv))
-        .flatten();
-    if let Some(started) = passing {
-        plan.remarks.push(format!("edition check passed on {}", short(&t.commit)));
-        plan.fact("release-check", &format!("{} {started}", t.commit));
-    } else {
-        problems.push(format!("no passing `edition check` on {}; run it", short(&t.commit)));
+    if t.commit != t.line_tip {
+        problems.push(format!(
+            "no passing `edition check` on {}: it is not the tip of {}",
+            short(&t.commit),
+            t.line_branch
+        ));
+        return;
     }
+    match crate::results::passing_for_commit(&c.l, &c.git, argv, &t.line_branch, &t.commit) {
+        Ok(found) => {
+            plan.remarks.push(format!(
+                "edition check passed on {} (result {}, {} by {} on {})",
+                short(&t.commit),
+                &found.key[..12],
+                found.started,
+                found.by,
+                found.machine
+            ));
+            plan.fact("release-check", &format!("{} {} {}", t.commit, found.key, found.started));
+        }
+        Err(why) => problems.push(format!("no passing `edition check` on {} ({why}); run it", short(&t.commit))),
+    }
+}
+
+/// `edition reuse key -- COMMAND`: the key this checkout and machine give the command.
+pub fn reuse_key(l: &Loaded, git: &Git, argv: &[String]) -> Result<i32, String> {
+    let parts = crate::results::key(l, git, argv, &Default::default())?;
+    let out = serde_json::json!({ "key": parts.digest(), "clean": crate::results::clean(git), "parts": parts });
+    crate::say!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    Ok(0)
+}
+
+/// `edition reuse show KEY`: a result and every request it answered.
+pub fn reuse_show(l: &Loaded, prefix: &str) -> Result<i32, String> {
+    let store = crate::results::Store::open(&l.cfg.product)?;
+    let found = store.find(prefix)?;
+    let requests: Vec<serde_json::Value> =
+        store.requests(&found.key).iter().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let out = serde_json::json!({ "result": found, "requests": requests });
+    crate::say!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    Ok(0)
 }
 
 fn tag_parts(c: &Ctx, view: &RemoteView, version: &str, pre: bool, problems: &mut Vec<String>) -> Option<TagParts> {
