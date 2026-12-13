@@ -27,6 +27,10 @@ USAGE
   edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]
                                          run while the checkout is the remote line's tip
   edition check                          run [release] check on the current line
+  edition reuse -- COMMAND [ARGS...]     run COMMAND on this checkout (drafts included) unless
+                                         an equivalent passing result answers it
+  edition reuse key -- COMMAND [ARGS...] print the result key and what it is made of
+  edition reuse show <key>               print a result and every request it answered
   edition ledger [--channel C]           print the ledger (from the ledger branch)
   edition ledger migrate                 move an in-tree ledger file to the ledger branch
   edition ledger reconcile [--abandon]   publish outcomes a crash or outage left unpublished
@@ -47,11 +51,17 @@ OPTIONS
   --allow-finding <id>  let one named content-check finding through (recorded)
   --allow-in-flight <ref>  release although this in-flight item (a pull request #N, or
                         an id `plan` prints) stays out; repeatable, recorded
+  --fresh               check, run, reuse: run even when a passing result would answer
+  --independent-of <who>  check, run, reuse: never reuse a result <who> produced; refused
+                        when you are <who>
+  --request <id>        check, run, reuse: the request this answers (default $GALLEY_REQUEST)
 
 ENVIRONMENT
   EDITION_ACTOR         recorded actor
   EDITION_EVENTS        append JSON-lines events here (`-` for standard error)
   EDITION_VAR_<NAME>    machine-specific values for {var.name}; printed by name, never recorded
+  EDITION_RESULTS       where this machine keeps results (default ~/.local/state/edition/results)
+  GALLEY_REQUEST        the Galley ask a check answers, recorded with its result
 
 Tiers: dev (any ref, local, unrecorded), staging (tip of main only), prod (final release
 tag on a release line, on the remote, every pin on a release tag).";
@@ -76,6 +86,9 @@ struct Opts {
     run_line: Option<String>,
     run_every: Option<u64>,
     run_command: Vec<String>,
+    fresh: bool,
+    independent_of: Option<String>,
+    request: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -104,12 +117,20 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--allow-finding" => o.allow_findings.push(val(a)?),
             "--allow-in-flight" => o.allow_in_flight.push(val(a)?),
             "--abandon" => o.abandon = true,
+            "--fresh" => o.fresh = true,
+            "--independent-of" => o.independent_of = Some(val(a)?),
+            "--request" => o.request = Some(val(a)?),
             "--line" if o.pos == ["run"] => o.run_line = Some(val(a)?),
             "--every" if o.pos == ["run"] => {
-                o.run_every = Some(val(a)?.parse::<u64>().ok().filter(|&s| s > 0)
-                    .ok_or("--every needs a positive whole number of seconds")?);
+                o.run_every = Some(
+                    val(a)?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&s| s > 0)
+                        .ok_or("--every needs a positive whole number of seconds")?,
+                );
             }
-            "--" if o.pos == ["run"] => {
+            "--" if o.pos == ["run"] || o.pos == ["reuse"] || o.pos == ["reuse", "key"] => {
                 o.run_command.extend(it.cloned());
                 break;
             }
@@ -168,6 +189,23 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         };
     }
     let git = Git::with_env(&l.root, &l.run_path(), &l.cfg.run.tool_env);
+    let by =
+        o.by.clone()
+            .or_else(|| std::env::var("EDITION_ACTOR").ok().filter(|s| !s.is_empty()))
+            .or_else(|| git.user_name())
+            .unwrap_or_else(|| "unknown".into());
+    let ask = crate::results::Ask {
+        fresh: o.fresh,
+        independent_of: o.independent_of.clone(),
+        request: crate::results::request_id(o.request.clone()),
+        by: by.clone(),
+    };
+    let report = |result: Result<i32, String>| {
+        Ok(result.unwrap_or_else(|reason| {
+            crate::warn!("edition: {}", crate::util::redact(&reason));
+            1
+        }))
+    };
     if let Some("run" | "check") = o.pos.first().map(String::as_str) {
         let command = if o.pos == ["check"] {
             match l.cfg.release.as_ref().and_then(|release| release.check.as_deref()) {
@@ -180,19 +218,20 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         } else if o.pos == ["run"] && !o.run_command.is_empty() {
             &o.run_command
         } else {
-            return Err("usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into());
+            return Err(
+                "usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into()
+            );
         };
-        let result = crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command);
-        return Ok(result.unwrap_or_else(|reason| {
-            crate::warn!("edition: {}", crate::util::redact(&reason));
-            1
-        }));
+        return report(crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command, ask));
     }
-    let by =
-        o.by.clone()
-            .or_else(|| std::env::var("EDITION_ACTOR").ok().filter(|s| !s.is_empty()))
-            .or_else(|| git.user_name())
-            .unwrap_or_else(|| "unknown".into());
+    if o.pos.first().is_some_and(|c| c == "reuse") {
+        return match (o.pos.get(1).map(String::as_str), o.run_command.is_empty()) {
+            (None, false) => report(crate::run::anywhere(&l, git, &o.run_command, ask)),
+            (Some("key"), false) => report(commands::reuse_key(&l, &git, &o.run_command)),
+            (Some("show"), true) => report(commands::reuse_show(&l, need(&o.pos, 2, "result key")?)),
+            _ => Err("usage: edition reuse [--fresh] [--independent-of WHO] -- COMMAND, edition reuse key -- COMMAND, or edition reuse show KEY".into()),
+        };
+    }
     let ctx = Ctx {
         l,
         git,

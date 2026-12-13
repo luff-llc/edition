@@ -63,6 +63,7 @@ edition plan 0.6.0                     # what the release needs; what is still i
 edition verify --online                # every invariant; exit 1 on an error
 edition run --line release/0.6 -- cargo test --locked
 edition check                         # run the repository's configured release check
+edition reuse -- cargo test --locked   # run unless an equivalent passing result answers it
 
 edition deploy staging-home main       # dry run: prints the plan and a receipt
 edition deploy staging-home main --apply --confirm <receipt>
@@ -103,11 +104,32 @@ a detached HEAD, supply `--line`. Edition checks the tip every 60 seconds by def
 and stops the command's process group if the line moves. It passes `EDITION_RUN_LINE`
 and `EDITION_RUN_COMMIT` to the command, which otherwise inherits your environment.
 If the remote becomes unreadable during a run, Edition warns once and keeps checking.
-Commands run from the repository root and write their outcome under `.edition/runs/`.
+Commands run from the repository root.
 
 Set `[release] check = ["cargo", "test"]` in `edition.toml` to make `edition check` run
 that command on the current line. Release tag plans show the passing check and require
-its record for the configured command at the current release-line tip.
+a passing result for the tag commit's own tree at the current release-line tip.
+
+### Reusing verified results
+
+`edition check`, `edition run` and `edition reuse -- COMMAND` (any checkout, drafts
+included) key every result by the source tree the command sees (tracked, draft and
+untracked files git does not ignore, plus `[reuse] inputs`), the toolchain, the platform,
+the declared environment and the command. An equivalent request is answered by the
+passing result instead of a second run, and says so; one already running on the machine
+is waited for, not run beside. Failures are never reused, `--fresh` always runs, and
+`--independent-of WHO` never takes WHO's result (and refuses WHO). Results are kept per
+machine and user, shared by every checkout; `edition reuse key -- COMMAND` prints a key
+and its parts, `edition reuse show KEY` a result and every request it answered. The
+rules are the scenario tests in `tests/reuse.rs`.
+
+```toml
+[reuse]
+toolchain = [["rustc", "-Vv"], ["cargo", "-V"]]   # default for cargo; replaces the defaults
+platform = [["xcodebuild", "-version"]]            # beyond OS and architecture
+env = ["RUSTFLAGS"]                                # digests of values, never the values
+inputs = ["vendor/core.tgz"]                       # ignored files the check reads
+```
 
 Configured commands run with a cleared environment (`PATH`, `HOME`, `LANG`, `TMPDIR`
 and the variables a channel declares), so a deploy script that needs a credential must

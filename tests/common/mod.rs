@@ -92,6 +92,7 @@ pub fn edition_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
     // Check trees go beside the test's repositories, never in the real cache.
     if let Some(root) = dir.parent() {
         c.env("XDG_CACHE_HOME", root.join("cache"));
+        c.env("XDG_STATE_HOME", root.join("state"));
     }
     for (k, v) in env {
         c.env(k, v);

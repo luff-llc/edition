@@ -394,6 +394,32 @@ pub struct RunCfg {
     pub trust_group_writable: Vec<String>,
 }
 
+/// What makes two checks the same check (`[reuse]`). `edition check`, `edition run` and
+/// `edition reuse` key every result by the source tree, these probes and the command,
+/// and answer an equivalent request with the passing result instead of a second run.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReuseCfg {
+    /// Never answer a request with an earlier result (results are still recorded).
+    #[serde(default)]
+    pub off: bool,
+    /// Commands whose output names the toolchain (`["rustc", "-Vv"]`). Replaces the
+    /// defaults Edition picks from the command's program.
+    #[serde(default)]
+    pub toolchain: Vec<Vec<String>>,
+    /// Commands whose output names the platform beyond OS and architecture
+    /// (`["xcodebuild", "-version"]`).
+    #[serde(default)]
+    pub platform: Vec<Vec<String>>,
+    /// Variables whose values change the result. Their digests are kept, never values.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Files git ignores that the check reads (generated inputs, vendored builds),
+    /// relative to the repository. Their contents join the source tree.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptCfg {
@@ -474,6 +500,8 @@ pub struct Config {
     pub run: RunCfg,
     #[serde(default)]
     pub receipts: ReceiptCfg,
+    #[serde(default)]
+    pub reuse: ReuseCfg,
     #[serde(default)]
     pub check_tree: CheckTreeCfg,
 }
@@ -834,6 +862,21 @@ impl Loaded {
         if let Some(check) = c.release.as_ref().and_then(|release| release.check.as_ref()) {
             if check.first().is_none_or(String::is_empty) || check.iter().any(|arg| arg.contains('\0')) {
                 errs.push("release.check must be an argument list starting with a command".into());
+            }
+        }
+        for probe in c.reuse.toolchain.iter().chain(&c.reuse.platform) {
+            if probe.first().is_none_or(String::is_empty) || probe.iter().any(|arg| arg.contains('\0')) {
+                errs.push("reuse.toolchain and reuse.platform take argument lists starting with a command".into());
+            }
+        }
+        for name in &c.reuse.env {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                errs.push(format!("reuse.env `{name}` must be a variable name"));
+            }
+        }
+        for input in &c.reuse.inputs {
+            if !inside(input) || input.starts_with('-') || input.starts_with(':') {
+                errs.push(format!("reuse.inputs `{input}` must be a relative path inside the repository"));
             }
         }
         for vf in &c.version_files {

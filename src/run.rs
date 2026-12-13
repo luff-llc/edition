@@ -1,10 +1,8 @@
 use crate::config::Loaded;
 use crate::git::{Git, Refs};
 use crate::policy::RemoteView;
-use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use crate::results::{Ask, Decision, Plan};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
@@ -42,69 +40,16 @@ fn interruption_exit() -> Option<i32> {
     (signal != 0).then_some(128 + signal)
 }
 
-#[derive(Deserialize, Serialize)]
-struct RunRecord {
-    line: String,
-    commit: String,
-    argv: Vec<String>,
-    started: String,
-    seconds: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    exit: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stopped: Option<String>,
-}
-
-const RUNS_DIR: &str = ".edition/runs";
-
-fn record_name(commit: &str) -> String {
-    format!("{RUNS_DIR}/{commit}.json")
-}
-
-fn record_path(root: &Path, git: &Git, commit: &str) -> Result<PathBuf, String> {
-    let state = root.join(".edition");
-    crate::steps::ensure_private_dir(&state)?;
-    let name = record_name(commit);
-    let ignore = state.join(".gitignore");
-    if !git.ok(&["check-ignore", "-q", "--", &name])
-        && ignore.symlink_metadata().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-    {
-        crate::steps::write_private(&ignore, "*\n")?;
-    }
-    if !git.ok(&["check-ignore", "-q", "--", &name]) || git.is_tracked(&name) {
-        return Err(format!("{name} must be ignored by git; add /{RUNS_DIR}/ to .gitignore"));
-    }
-    crate::steps::ensure_private_dir(&root.join(RUNS_DIR))?;
-    let path = root.join(&name);
-    if path.symlink_metadata().is_ok() {
-        crate::safefs::checked(root, &name)?;
-    }
-    Ok(path)
-}
-
-/// Returns the start time of the passing check for this exact branch, commit and argv.
-pub fn passing_check(root: &Path, git: &Git, line: &str, commit: &str, expected: &[String]) -> Option<String> {
-    let name = record_name(commit);
-    let path = crate::safefs::checked(root, &name).ok()?;
-    let uid = crate::config::current_uid().ok()?;
-    for rel in [".edition", RUNS_DIR] {
-        crate::steps::ensure_private_dir(&root.join(rel)).ok()?;
-    }
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file()
-        || meta.uid() != uid
-        || meta.permissions().mode() & 0o077 != 0
-        || !git.ok(&["check-ignore", "-q", "--", &name])
-    {
-        return None;
-    }
-    let raw = crate::safefs::read(root, &name).ok()?;
-    let run: RunRecord = serde_json::from_str(&raw).ok()?;
-    (run.line == line && run.commit == commit && run.argv == expected && run.exit == Some(0) && run.stopped.is_none())
-        .then_some(run.started)
-}
-
-pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, command: &[String]) -> Result<i32, String> {
+/// `edition run` and `edition check`: the command runs only while this checkout is the
+/// live tip of its line, and is answered by an equivalent passing result when there is one.
+pub fn on_line(
+    config: &Loaded,
+    git: Git,
+    name: Option<String>,
+    every: u64,
+    command: &[String],
+    ask: Ask,
+) -> Result<i32, String> {
     let head = git.resolve("HEAD").ok_or("cannot resolve HEAD")?;
     let remote = &config.cfg.remote;
     let view = RemoteView::build(&git, remote, true)?;
@@ -129,24 +74,59 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
     if !dirty.is_empty() {
         return Err(format!("{line} is at {} and this checkout has tracked changes. Commit and push them or restore the tracked tree and run again.", &head[..8]));
     }
+    let watch = Watch { line: line.clone(), url: view.fetch_url.clone(), remote: remote.clone(), every };
+    supervise(config, git, &head, Some(watch), command, ask)
+}
 
-    let path = record_path(&config.root, &git, &head)?;
+/// `edition reuse -- COMMAND`: any checkout, draft changes included; the command runs
+/// unless an equivalent passing result answers it.
+pub fn anywhere(config: &Loaded, git: Git, command: &[String], ask: Ask) -> Result<i32, String> {
+    let head = git.resolve("HEAD").unwrap_or_default();
+    supervise(config, git, &head, None, command, ask)
+}
+
+struct Watch {
+    line: String,
+    url: String,
+    remote: String,
+    every: u64,
+}
+
+fn supervise(
+    config: &Loaded,
+    git: Git,
+    head: &str,
+    watch: Option<Watch>,
+    command: &[String],
+    ask: Ask,
+) -> Result<i32, String> {
+    let plan = Plan::new(config, &git, command, ask)?;
     catch_interruptions()?;
+    let decision = plan.decide(config.cfg.reuse.off, &|| interruption_exit().is_some())?;
+    let _held = match decision {
+        Decision::Reuse(found) => {
+            plan.reused(&found, head)?;
+            return Ok(0);
+        }
+        Decision::Interrupted => return Ok(interruption_exit().unwrap_or(130)),
+        Decision::Run { held } => held,
+    };
     if let Some(code) = interruption_exit() {
         return Ok(code);
     }
     let started = crate::util::now_utc();
     let start = Instant::now();
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .current_dir(&config.root)
-        .env("EDITION_RUN_LINE", format!("{product}:{line}"))
-        .env("EDITION_RUN_COMMIT", &head)
-        .process_group(0)
-        .spawn()
-        .map_err(|err| format!("cannot start {}: {err}", command[0]))?;
+    let mut child = Command::new(&command[0]);
+    child.args(&command[1..]).current_dir(&config.root).process_group(0);
+    if let Some(w) = &watch {
+        child.env("EDITION_RUN_LINE", format!("{}:{}", config.cfg.product, w.line)).env("EDITION_RUN_COMMIT", head);
+    }
+    if let Some(key) = plan.key() {
+        child.env("EDITION_RESULT_KEY", key);
+    }
+    let mut child = child.spawn().map_err(|err| format!("cannot start {}: {err}", command[0]))?;
 
-    let interval = Duration::from_secs(every);
+    let interval = Duration::from_secs(watch.as_ref().map_or(60, |w| w.every));
     let mut last_read = Instant::now();
     let mut read: Option<mpsc::Receiver<Result<Option<String>, String>>> = None;
     let mut warned = false;
@@ -158,24 +138,28 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
             break (Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))), None);
         }
+        let Some(w) = &watch else {
+            thread::sleep(TICK);
+            continue;
+        };
         if let Some(result) = read.as_ref().and_then(|rx| rx.try_recv().ok()) {
             read = None;
             match result {
                 Ok(Some(tip)) if tip != head => {
-                    let subject = read_subject(git.clone(), view.fetch_url, tip.clone());
+                    let subject = read_subject(git.clone(), w.url.clone(), tip.clone());
                     end_group(&mut child)?;
                     let subject =
                         subject.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| "subject unavailable".into());
-                    crate::warn!("stopped: {line} moved to {} ({subject}); run again on it", &tip[..8]);
+                    crate::warn!("stopped: {} moved to {} ({subject}); run again on it", w.line, &tip[..8]);
                     break (None, Some(format!("stopped: superseded by {tip}")));
                 }
                 Ok(None) => {
                     end_group(&mut child)?;
-                    crate::warn!("stopped: {line} was removed from {remote}; restore it and run again");
-                    break (None, Some(format!("stopped: {line} was removed from {remote}")));
+                    crate::warn!("stopped: {} was removed from {}; restore it and run again", w.line, w.remote);
+                    break (None, Some(format!("stopped: {} was removed from {}", w.line, w.remote)));
                 }
                 Err(reason) if !warned => {
-                    crate::warn!("edition: cannot read {line} from {remote}; continuing: {reason}");
+                    crate::warn!("edition: cannot read {} from {}; continuing: {reason}", w.line, w.remote);
                     warned = true;
                 }
                 _ => {}
@@ -184,7 +168,7 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
         if read.is_none() && last_read.elapsed() >= interval {
             last_read = Instant::now();
             let (tx, rx) = mpsc::channel();
-            let (git, url, line) = (git.clone(), view.fetch_url.clone(), line.clone());
+            let (git, url, line) = (git.clone(), w.url.clone(), w.line.clone());
             thread::spawn(move || {
                 let result = crate::gitcfg::audit(&git)
                     .and_then(|_| git.ls_remote(&url))
@@ -196,20 +180,15 @@ pub fn on_line(config: &Loaded, git: Git, name: Option<String>, every: u64, comm
         thread::sleep(TICK);
     };
     let interrupted = interruption_exit();
-    let run = RunRecord {
-        line,
-        commit: head,
-        argv: command.to_vec(),
+    let saved = plan.ran(
+        head,
+        watch.map(|w| w.line),
         started,
-        seconds: start.elapsed().as_secs_f64(),
-        exit: interrupted.or(exit),
-        stopped: stopped.filter(|_| interrupted.is_none()),
-    };
-    let text = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
-    // The run may have changed its checkout. Recheck the ignored path and private directories.
-    let saved = record_path(&config.root, &git, &run.commit)
-        .and_then(|_| crate::steps::write_private(&path, &format!("{text}\n")));
-    if let Some(code) = interruption_exit() {
+        start.elapsed().as_secs_f64(),
+        interrupted.or(exit),
+        stopped.filter(|_| interrupted.is_none()),
+    );
+    if let Some(code) = interrupted {
         if let Err(error) = saved {
             crate::warn!("edition: could not save the interrupted run: {error}");
         }
