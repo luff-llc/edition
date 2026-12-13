@@ -49,11 +49,15 @@ pub fn on_line(
     every: u64,
     command: &[String],
     ask: Ask,
+    release: bool,
 ) -> Result<i32, String> {
     let head = git.resolve("HEAD").ok_or("cannot resolve HEAD")?;
     let remote = &config.cfg.remote;
     let view = RemoteView::build(&git, remote, true)?;
     let line = resolve_line(&git, name, &view.branches, remote, &head)?;
+    if git.resolve("HEAD").as_deref() != Some(head.as_str()) {
+        return Err("HEAD moved while the remote was read; run again".into());
+    }
     let tip = view.branch(&line).ok_or_else(|| format!("{line} has no tip on {remote}"))?;
     if head != tip {
         let (head, tip) = (&head[..8], &tip[..8]);
@@ -75,14 +79,14 @@ pub fn on_line(
         return Err(format!("{line} is at {} and this checkout has tracked changes. Commit and push them or restore the tracked tree and run again.", &head[..8]));
     }
     let watch = Watch { line: line.clone(), url: view.fetch_url.clone(), remote: remote.clone(), every };
-    supervise(config, git, &head, Some(watch), command, ask)
+    supervise(config, git, &head, Some(watch), command, ask, release)
 }
 
 /// `edition reuse -- COMMAND`: any checkout, draft changes included; the command runs
 /// unless an equivalent passing result answers it.
 pub fn anywhere(config: &Loaded, git: Git, command: &[String], ask: Ask) -> Result<i32, String> {
     let head = git.resolve("HEAD").unwrap_or_default();
-    supervise(config, git, &head, None, command, ask)
+    supervise(config, git, &head, None, command, ask, false)
 }
 
 struct Watch {
@@ -99,19 +103,26 @@ fn supervise(
     watch: Option<Watch>,
     command: &[String],
     ask: Ask,
+    release: bool,
 ) -> Result<i32, String> {
     let mut context = std::collections::BTreeMap::new();
     if let Some(w) = &watch {
         context.insert("EDITION_RUN_LINE".to_string(), format!("{}:{}", config.cfg.product, w.line));
         context.insert("EDITION_RUN_COMMIT".to_string(), head.to_string());
     }
-    let plan = Plan::new(config, &git, command, context.clone(), ask)?;
+    let plan = Plan::new(config, &git, command, context.clone(), ask, release)?;
     catch_interruptions()?;
-    let decision = plan.decide(config.cfg.reuse.off, &|| interruption_exit().is_some())?;
+    let decision = match plan.decide(config, &git, config.cfg.reuse.off, &|| interruption_exit().is_some()) {
+        Ok(d) => d,
+        Err(e) => {
+            plan.settle_release(false)?;
+            return Err(e);
+        }
+    };
     let _held = match decision {
         Decision::Reuse(found) => {
             plan.reused(&found, head)?;
-            return Ok(0);
+            return Ok(interruption_exit().unwrap_or(0));
         }
         Decision::Interrupted => return Ok(interruption_exit().unwrap_or(130)),
         Decision::Run { held } => held,
@@ -121,26 +132,41 @@ fn supervise(
     }
     // The line may have moved while an equivalent run was waited for.
     if let Some(w) = &watch {
-        if let Ok(Some(tip)) = crate::gitcfg::audit(&git)
+        match crate::gitcfg::audit(&git)
             .and_then(|_| git.ls_remote(&w.url))
             .map(|(heads, _)| heads.into_iter().find_map(|(name, sha)| (name == w.line).then_some(sha)))
         {
-            if tip != head {
+            Ok(Some(tip)) if tip != head => {
+                plan.settle_release(false)?;
                 return Err(format!("{} moved to {} while this waited; run again on it", w.line, &tip[..8]));
             }
+            Ok(None) => {
+                plan.settle_release(false)?;
+                return Err(format!("{} was removed from {} while this waited", w.line, w.remote));
+            }
+            _ => {}
         }
     }
     let started = crate::util::now_utc();
     let start = Instant::now();
     let mut child = Command::new(&command[0]);
-    child.args(&command[1..]).current_dir(&config.root).stdin(std::process::Stdio::null()).process_group(0);
+    child.args(&command[1..]).current_dir(&config.root).process_group(0);
+    if !crate::results::stdin_carries_data() {
+        child.stdin(std::process::Stdio::null());
+    }
     for (name, value) in &context {
         child.env(name, value);
     }
     if let Some(key) = plan.key() {
         child.env("EDITION_RESULT_KEY", key);
     }
-    let mut child = child.spawn().map_err(|err| format!("cannot start {}: {err}", command[0]))?;
+    let mut child = match child.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            plan.settle_release(false)?;
+            return Err(format!("cannot start {}: {err}", command[0]));
+        }
+    };
 
     let interval = Duration::from_secs(watch.as_ref().map_or(60, |w| w.every));
     let mut last_read = Instant::now();
@@ -206,6 +232,8 @@ fn supervise(
         interrupted.or(exit),
         stopped.filter(|_| interrupted.is_none()),
     );
+    let kept_pass = matches!(&saved, Ok(Some(o)) if o.passed());
+    plan.settle_release(kept_pass)?;
     // A signal during the save still ends the run as interrupted.
     if let Some(code) = interrupted.or_else(interruption_exit) {
         if let Err(error) = saved {

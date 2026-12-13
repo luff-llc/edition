@@ -161,6 +161,21 @@ impl Git {
         Ok((fetch, push, raw))
     }
 
+    /// `run`, keeping the output's exact bytes (paths need not be UTF-8).
+    pub fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = self.command(args).output().map_err(|e| format!("cannot run git: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(crate::util::redact(&format!(
+                "git {} failed in {}: {}",
+                args.join(" "),
+                self.dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+
     pub fn run(&self, args: &[&str]) -> Result<String, String> {
         let out = self.command(args).output().map_err(|e| format!("cannot run git: {e}"))?;
         if out.status.success() {

@@ -201,9 +201,10 @@ fn equivalent_requests_at_once_run_once_and_every_request_is_kept() {
 fn a_release_tag_needs_a_clean_passing_check_of_the_commit_and_runs_nothing_to_decide() {
     let (root, work) = configured(
         "reuse-release",
-        "\n[reuse]\ntoolchain = [[\"sh\", \"-c\", \"echo probed >> ../probed; echo tool 1\"]]\n",
+        "\n[reuse]\ntoolchain = [[\"sh\", \"-c\", \"echo probed >> ../probed; cat ../tool\"]]\n",
     );
     let probed = || std::fs::read_to_string(root.join("probed")).map(|t| t.lines().count()).unwrap_or(0);
+    std::fs::write(root.join("tool"), "tool 1\n").expect("tool");
     line_with_version(&work, "0.6", "0.6.0");
     git(&work, &["checkout", "-q", "release/0.6"]);
     // A pass of the same command outside `edition check` is not evidence for the tag.
@@ -241,6 +242,14 @@ fn a_release_tag_needs_a_clean_passing_check_of_the_commit_and_runs_nothing_to_d
         plan.stdout
     );
 
+    // A later check that leaves no record (its probe fails) takes the release record away.
+    std::fs::remove_file(root.join("tool")).expect("rm");
+    assert_eq!(edition(&work, &["check"]).code, 0);
+    assert!(edition(&work, &["tag", "0.6.0"]).stderr.contains("there is no clean"));
+    std::fs::write(root.join("tool"), "tool 1\n").expect("tool");
+    assert_eq!(edition(&work, &["check"]).code, 0);
+    assert_eq!(edition(&work, &["tag", "0.6.0"]).code, 0);
+
     // While a fresh repeat runs, the earlier pass answers neither a check nor a tag.
     use std::process::{Command, Stdio};
     std::fs::write(root.join("pause"), "2").expect("pause");
@@ -275,6 +284,24 @@ fn hidden_changes_changes_during_a_run_and_a_different_runner_are_never_the_same
     git(&work, &["update-index", "--no-assume-unchanged", "Cargo.toml"]);
     git(&work, &["checkout", "--", "Cargo.toml"]);
 
+    // Any file name git can hold is read, and so is a file's whole mode.
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"odd \xff name\tx y");
+    std::fs::write(work.join(odd), "1").expect("odd");
+    assert_eq!(edition(&work, &argv).code, 0);
+    assert_eq!(runs(&root), 3);
+    std::fs::write(work.join(odd), "2").expect("odd");
+    assert!(edition(&work, &argv).stderr.contains("source files"));
+    assert_eq!(runs(&root), 4);
+    std::fs::remove_file(work.join(odd)).expect("rm");
+    use std::os::unix::fs::PermissionsExt;
+    let script = work.join("scripts/record.sh");
+    assert!(edition(&work, &argv).stderr.contains("reused"));
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+    assert!(edition(&work, &argv).stderr.contains("source files"));
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(runs(&root), 5);
+
     // A command that changes the source leaves no result to reuse.
     let changing = ["reuse", "--", "sh", "-c", &format!("echo ran >> {}; date +%N >> notes.txt", count.display())];
     let first = edition(&work, &changing);
@@ -282,15 +309,15 @@ fn hidden_changes_changes_during_a_run_and_a_different_runner_are_never_the_same
     std::fs::remove_file(work.join("notes.txt")).expect("rm");
     assert!(!edition(&work, &changing).stderr.contains("reused"));
     std::fs::remove_file(work.join("notes.txt")).expect("rm");
-    assert_eq!(runs(&root), 4);
+    assert_eq!(runs(&root), 7);
 
     // `edition run` tells the command its line and commit; a plain pass does not answer it.
     let run = ["run", "--", "sh", "-c", &format!("echo ran >> {}", count.display())];
     let on_line = edition(&work, &run);
     assert!(on_line.stderr.contains("line or commit"), "{}", on_line.stderr);
-    assert_eq!(runs(&root), 5);
+    assert_eq!(runs(&root), 8);
     assert!(edition(&work, &run).stderr.contains("reused"));
-    assert_eq!(runs(&root), 5);
+    assert_eq!(runs(&root), 8);
 
     // An unnamed producer or caller never counts as independent.
     let home = root.join("home");

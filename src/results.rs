@@ -65,6 +65,8 @@ pub struct Parts {
     pub command: String,
     /// What Edition tells the command: `EDITION_RUN_LINE` and `EDITION_RUN_COMMIT`.
     pub context: BTreeMap<String, String>,
+    /// Whether the checkout was exactly HEAD.
+    pub clean: bool,
 }
 
 impl Parts {
@@ -97,6 +99,9 @@ impl Parts {
         }
         if self.inputs != other.inputs {
             out.push("declared inputs".into());
+        }
+        if self.clean != other.clean {
+            out.push(format!("clean checkout {} then, {} now", other.clean, self.clean));
         }
         for (what, a, b) in [
             ("toolchain", &self.toolchain, &other.toolchain),
@@ -178,7 +183,7 @@ impl Ask {
     pub fn validate(&self) -> Result<(), String> {
         match &self.independent_of {
             Some(who) if who.is_empty() => Err("--independent-of needs the builder's name".into()),
-            Some(_) if self.by == UNNAMED => {
+            Some(_) if self.by.trim().is_empty() || self.by == UNNAMED => {
                 Err("an independent check needs your name: pass --by or set EDITION_ACTOR".into())
             }
             Some(who) if *who == self.by => Err(format!(
@@ -189,7 +194,11 @@ impl Ask {
     }
 
     pub fn accepts(&self, outcome: &Outcome) -> bool {
-        outcome.passed() && self.independent_of.as_ref().is_none_or(|who| outcome.by != *who && outcome.by != UNNAMED)
+        outcome.passed()
+            && self
+                .independent_of
+                .as_ref()
+                .is_none_or(|who| outcome.by != *who && outcome.by != UNNAMED && !outcome.by.trim().is_empty())
     }
 }
 
@@ -251,6 +260,7 @@ pub fn key(l: &Loaded, git: &Git, argv: &[String], context: &BTreeMap<String, St
         env,
         command: command_id(argv),
         context: context.clone(),
+        clean: clean(git),
     })
 }
 
@@ -286,30 +296,44 @@ fn frame(hash: &mut crate::util::StreamHash, bytes: &[u8]) {
 }
 
 fn walk_repo(git: &Git, top: &Path, hash: &mut crate::util::StreamHash, depth: usize) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
     let here = Git { dir: top.to_path_buf(), env: git.env.clone() };
-    let listed = here.run(&["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--stage"])?;
-    let mut entries: BTreeMap<String, bool> = BTreeMap::new();
-    for record in listed.split('\0').filter(|r| !r.is_empty()) {
-        // `--stage` prints "mode object stage\tpath" for tracked paths, the path alone otherwise.
-        let (gitlink, path) = match record.split_once('\t') {
-            Some((meta, path)) if meta.split(' ').count() == 3 => (meta.starts_with("160000 "), path),
-            _ => (false, record),
-        };
-        let seen = entries.entry(path.to_string()).or_insert(false);
-        *seen |= gitlink;
+    // Tracked paths with their mode and object, then untracked ones, each listed alone so
+    // no file name can be read as the other kind of record.
+    let tracked = here.run_bytes(&["ls-files", "-z", "--cached", "--stage"])?;
+    let untracked = here.run_bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let mut entries: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    for record in tracked.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = record.iter().position(|&b| b == b'\t').ok_or("git ls-files printed a record without a path")?;
+        let (meta, path) = (&record[..tab], &record[tab + 1..]);
+        let gitlink = meta.starts_with(b"160000 ").then(|| meta.to_vec());
+        let slot = entries.entry(path.to_vec()).or_insert(None);
+        if gitlink.is_some() {
+            *slot = gitlink;
+        }
+    }
+    for path in untracked.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        entries.entry(path.to_vec()).or_insert(None);
     }
     for (path, gitlink) in entries {
-        let full = top.join(&path);
-        if gitlink && full.join(".git").exists() {
+        let rel = Path::new(std::ffi::OsStr::from_bytes(&path));
+        let full = top.join(rel);
+        if let Some(meta) = gitlink {
             frame(hash, b"submodule");
-            frame(hash, path.as_bytes());
-            if depth >= SUBMODULE_DEPTH {
-                return Err(format!("submodules nest deeper than {SUBMODULE_DEPTH} at {path}"));
+            frame(hash, &path);
+            frame(hash, &meta);
+            if full.join(".git").exists() {
+                if depth >= SUBMODULE_DEPTH {
+                    return Err(format!("submodules nest deeper than {SUBMODULE_DEPTH} at {}", rel.display()));
+                }
+                let sub = Git { dir: full.clone(), env: git.env.clone() };
+                frame(hash, sub.run(&["rev-parse", "HEAD"]).unwrap_or_default().as_bytes());
+                walk_repo(git, &full, hash, depth + 1)?;
             }
-            walk_repo(git, &full, hash, depth + 1)?;
+            frame(hash, b"end submodule");
             continue;
         }
-        walk_path(&full, Path::new(&path), hash)?;
+        walk_path(&full, rel, hash)?;
     }
     Ok(())
 }
@@ -332,7 +356,8 @@ fn walk_path(full: &Path, shown: &Path, hash: &mut crate::util::StreamHash) -> R
             file_bytes(full, hash)?;
         }
     } else if meta.is_file() {
-        frame(hash, if meta.permissions().mode() & 0o111 != 0 { b"exec" } else { b"file" });
+        frame(hash, b"file");
+        hash.update(&(meta.permissions().mode() & 0o7777).to_be_bytes());
         file_bytes(full, hash)?;
     } else if meta.is_dir() {
         frame(hash, b"dir");
@@ -345,6 +370,7 @@ fn walk_path(full: &Path, shown: &Path, hash: &mut crate::util::StreamHash) -> R
         for name in names {
             walk_path(&full.join(&name), &shown.join(&name), hash)?;
         }
+        frame(hash, b"end dir");
     } else {
         frame(hash, b"other");
     }
@@ -560,7 +586,7 @@ impl Store {
         }
     }
 
-    fn save(&self, outcome: &Outcome) -> Result<(), String> {
+    fn save(&self, outcome: &Outcome, release: bool) -> Result<(), String> {
         self.check()?;
         let text = serde_json::to_string_pretty(outcome).map_err(|e| e.to_string())? + "\n";
         // This run's own copy keeps its provenance after a later run of the key.
@@ -568,7 +594,7 @@ impl Store {
         crate::steps::write_private(&self.path(&outcome.key), &text)?;
         let last = self.dir.join(format!("last-{}", &outcome.parts.command[..16]));
         crate::steps::write_private(&last, &format!("{}\n", outcome.key))?;
-        if let (true, Some(line)) = (outcome.clean, &outcome.line) {
+        if let (true, true, Some(line)) = (release, outcome.clean, &outcome.line) {
             let id =
                 release_key(&outcome.parts.product, &outcome.parts.dir, line, &outcome.commit, &outcome.parts.command);
             crate::steps::write_private(&self.dir.join(format!("release-{id}")), &format!("{}\n", outcome.key))?;
@@ -627,15 +653,15 @@ impl Store {
 
     /// Holds `key` on this machine so an equivalent request waits instead of running
     /// beside it. The lock is the kernel's: it ends when its holder ends, however it ends.
-    pub fn hold(&self, key: &str, interrupted: &dyn Fn() -> bool) -> Result<Option<Held>, String> {
+    pub fn hold(&self, key: &str, interrupted: &dyn Fn() -> bool) -> Result<Option<(Held, bool)>, String> {
         let file = self.lock_file(key)?;
         let mut said = false;
         loop {
             if interrupted() {
                 return Ok(None);
             }
-            if flock(&file, LOCK_EX | LOCK_NB) {
-                return Ok(Some(Held(file)));
+            if flock(&file, LOCK_EX | LOCK_NB)? {
+                return Ok(Some((Held(file), said)));
             }
             if !said {
                 crate::warn!(
@@ -647,11 +673,18 @@ impl Store {
         }
     }
 
-    /// Whether a run of `key` is in progress on this machine.
-    fn busy(&self, key: &str) -> bool {
-        match self.lock_file(key) {
-            Ok(file) => !flock(&file, LOCK_SH | LOCK_NB),
-            Err(_) => true,
+    /// A shared hold on `key` while no run of it is in progress, kept while a record is read.
+    fn idle(&self, key: &str) -> Result<Option<std::fs::File>, String> {
+        let file = self.lock_file(key)?;
+        Ok(flock(&file, LOCK_SH | LOCK_NB)?.then_some(file))
+    }
+
+    /// Forgets the release record of a line-bound check that did not pass and stay kept.
+    fn forget_release(&self, id: &str) -> Result<(), String> {
+        self.check()?;
+        match std::fs::remove_file(self.dir.join(format!("release-{id}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
         }
     }
 }
@@ -660,13 +693,27 @@ const LOCK_SH: i32 = 1;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 
-fn flock(file: &std::fs::File, op: i32) -> bool {
+#[cfg(target_os = "linux")]
+const EWOULDBLOCK: i32 = 11;
+#[cfg(target_os = "macos")]
+const EWOULDBLOCK: i32 = 35;
+
+/// Takes the lock: `Ok(true)` held, `Ok(false)` someone else holds it, `Err` when locking
+/// itself fails (which must not look like waiting for someone).
+fn flock(file: &std::fs::File, op: i32) -> Result<bool, String> {
     extern "C" {
         #[link_name = "flock"]
         fn sys_flock(fd: i32, operation: i32) -> i32;
     }
     // SAFETY: the descriptor belongs to `file`, which outlives the call.
-    unsafe { sys_flock(file.as_raw_fd(), op) == 0 }
+    if unsafe { sys_flock(file.as_raw_fd(), op) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(EWOULDBLOCK) => Ok(false),
+        _ => Err(format!("cannot lock a result: {error}")),
+    }
 }
 
 /// A held key; dropping it (or the process ending) lets the next request look again.
@@ -715,6 +762,14 @@ pub struct Plan {
     pub store: Option<Store>,
     pub ask: Ask,
     context: BTreeMap<String, String>,
+    /// `edition check`: a clean pass here is a release record for the line's commit.
+    release: Option<String>,
+}
+
+/// Whether standard input carries data (a pipe or a file), which no key can describe.
+pub fn stdin_carries_data() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.is_file() && m.len() > 0)
 }
 
 impl Plan {
@@ -726,6 +781,7 @@ impl Plan {
         argv: &[String],
         context: BTreeMap<String, String>,
         ask: Ask,
+        release: bool,
     ) -> Result<Plan, String> {
         ask.validate()?;
         let store = match Store::open(&l.cfg.product) {
@@ -735,26 +791,67 @@ impl Plan {
                 None
             }
         };
-        let parts = match key(l, git, argv, &context) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                crate::warn!("edition: no result key, so nothing is reused or kept: {e}");
-                None
+        let parts = if stdin_carries_data() {
+            crate::warn!("edition: standard input carries data, which no key describes, so nothing is reused or kept");
+            None
+        } else {
+            match key(l, git, argv, &context) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    crate::warn!("edition: no result key, so nothing is reused or kept: {e}");
+                    None
+                }
             }
         };
-        Ok(Plan { parts, argv: argv.to_vec(), clean: clean(git), store, ask, context })
+        let release = match (release, context.get("EDITION_RUN_LINE"), context.get("EDITION_RUN_COMMIT")) {
+            (true, Some(line), Some(commit)) => {
+                let line = line.split_once(':').map_or(line.as_str(), |(_, l)| l);
+                let (_, dir) = repo_dir(l, git)?;
+                Some(release_key(&l.cfg.product, &dir, line, commit, &command_id(argv)))
+            }
+            _ => None,
+        };
+        let clean = parts.as_ref().map_or_else(|| clean(git), |p| p.clean);
+        Ok(Plan { parts, argv: argv.to_vec(), clean, store, ask, context, release })
+    }
+
+    /// A release-bound check that did not pass and stay kept leaves no release record.
+    pub fn settle_release(&self, kept_pass: bool) -> Result<(), String> {
+        match (&self.release, &self.store, kept_pass) {
+            (Some(id), Some(store), false) => store.forget_release(id),
+            (Some(id), None, false) => {
+                Store::open(self.parts.as_ref().map_or("", |p| &p.product)).and_then(|s| s.forget_release(id))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn key(&self) -> Option<String> {
         self.parts.as_ref().map(Parts::digest)
     }
 
-    pub fn decide(&self, reuse_off: bool, interrupted: &dyn Fn() -> bool) -> Result<Decision, String> {
+    pub fn decide(
+        &self,
+        l: &Loaded,
+        git: &Git,
+        reuse_off: bool,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Decision, String> {
         let (Some(store), Some(parts)) = (&self.store, &self.parts) else { return Ok(Decision::Run { held: None }) };
         let key = parts.digest();
         // Every run holds its key, a fresh one too, so nothing reuses the older result
         // while a repeat of it is under way.
-        let Some(held) = store.hold(&key, interrupted)? else { return Ok(Decision::Interrupted) };
+        let Some((held, waited)) = store.hold(&key, interrupted)? else { return Ok(Decision::Interrupted) };
+        if waited {
+            // The checkout may have changed while this waited.
+            let now = key_now(l, git, &self.argv, &self.context)?;
+            if now != *parts {
+                return Err(format!(
+                    "the checkout changed while this waited ({}); run again",
+                    now.differences(parts).join("; ")
+                ));
+            }
+        }
         if reuse_off || self.ask.fresh {
             return Ok(Decision::Run { held: Some(held) });
         }
@@ -784,6 +881,11 @@ impl Plan {
 
     /// Records that `reused` answered this request, and says so.
     pub fn reused(&self, reused: &Outcome, commit: &str) -> Result<(), String> {
+        if let (Some(store), Some(id), true) = (&self.store, &self.release, reused.clean) {
+            // The same key holds the same line and commit, so the pass stands for it again.
+            store.check()?;
+            crate::steps::write_private(&store.dir.join(format!("release-{id}")), &format!("{}\n", reused.key))?;
+        }
         if let Some(store) = &self.store {
             store.log(
                 &reused.key,
@@ -825,8 +927,9 @@ impl Plan {
         let (Some(store), Some(parts)) = (&self.store, &self.parts) else { return Ok(None) };
         let key = parts.digest();
         let run = crate::util::random_hex(8)?;
-        let after = crate::results::key(l, git, &self.argv, &self.context);
-        let same = after.as_ref().is_ok_and(|p| *p == *parts) && clean(git) == self.clean;
+        let after = key_now(l, git, &self.argv, &self.context);
+        let head = git.resolve("HEAD").unwrap_or_default();
+        let same = after.as_ref().is_ok_and(|p| *p == *parts) && head == commit;
         let outcome = Outcome {
             format: FORMAT,
             key: key.clone(),
@@ -844,6 +947,9 @@ impl Plan {
             line,
             request: self.ask.request.clone(),
         };
+        if same {
+            store.save(&outcome, self.release.is_some())?;
+        }
         let decision = if same { "ran" } else { "ran, not kept: the source changed during the run" };
         store.log(
             &key,
@@ -859,16 +965,20 @@ impl Plan {
         )?;
         if !same {
             let what = match &after {
+                Ok(p) if head != commit => format!("HEAD is {} now", &head[..head.len().min(8)]),
                 Ok(p) => p.differences(parts).join("; "),
                 Err(e) => e.clone(),
             };
             crate::warn!("edition: the result is not kept: the source changed while it ran ({what})");
             return Ok(None);
         }
-        store.save(&outcome)?;
         crate::warn!("edition: result {} recorded (edition reuse show {})", &key[..SHOWN], &key[..SHOWN]);
         Ok(Some(outcome))
     }
+}
+
+fn key_now(l: &Loaded, git: &Git, argv: &[String], context: &BTreeMap<String, String>) -> Result<Parts, String> {
+    key(l, git, argv, context)
 }
 
 /// This machine's name.
@@ -895,9 +1005,9 @@ pub fn passing_for_commit(l: &Loaded, git: &Git, argv: &[String], line: &str, co
     let Some(key) = read_private(&store.dir.join(format!("release-{id}")))?.map(|t| t.trim().to_string()) else {
         return Err("there is no clean `edition check` of it on this machine".into());
     };
-    if store.busy(&key) {
+    let Some(_idle) = store.idle(&key)? else {
         return Err("a run of it is in progress; wait for its result".into());
-    }
+    };
     match store.get(&key) {
         Some(o) if o.passed() && o.clean && o.commit == commit => Ok(o),
         Some(o) if o.commit == commit => Err("its last result failed".into()),

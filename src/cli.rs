@@ -193,7 +193,9 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         o.by.clone()
             .or_else(|| std::env::var("EDITION_ACTOR").ok().filter(|s| !s.is_empty()))
             .or_else(|| git.user_name())
-            .unwrap_or_else(|| "unknown".into());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::results::UNNAMED.into());
     let ask = crate::results::Ask {
         fresh: o.fresh,
         independent_of: o.independent_of.clone(),
@@ -222,7 +224,8 @@ fn dispatch(o: Opts) -> Result<i32, String> {
                 "usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into()
             );
         };
-        return report(crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command, ask));
+        let release = o.pos == ["check"];
+        return report(crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command, ask, release));
     }
     if o.pos.first().is_some_and(|c| c == "reuse") {
         return match (o.pos.get(1).map(String::as_str), o.run_command.is_empty()) {
