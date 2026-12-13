@@ -273,7 +273,10 @@ pub fn key(l: &Loaded, git: &Git, argv: &[String], context: &BTreeMap<String, St
 pub fn clean(git: &Git) -> bool {
     let status = git.run(&["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"]);
     let flags = git.run(&["ls-files", "-v"]);
-    matches!((status, flags), (Ok(s), Ok(f)) if s.is_empty() && f.lines().all(|l| l.starts_with("H ")))
+    // Index flags inside submodules hide changes from their status too.
+    let nested = git.run(&["submodule", "foreach", "--quiet", "--recursive", "git ls-files -v"]);
+    matches!((status, flags, nested), (Ok(s), Ok(f), Ok(n)) if s.is_empty()
+        && f.lines().chain(n.lines()).all(|l| l.starts_with("H ")))
 }
 
 /// SHA-256 over every path the command can see and the bytes on disk behind it. Git
