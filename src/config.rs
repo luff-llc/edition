@@ -170,6 +170,25 @@ pub struct Channel {
     #[serde(default)]
     pub requires: Vec<String>,
     pub note: Option<String>,
+    /// Who may change this channel's target: a command the deploy runs inside, which refuses
+    /// unless the caller is the target's one owner (`run`), or why none is needed (`none`).
+    /// Required on the staging and prod tiers of a running service (not a registry or a
+    /// review or store kind): a deploy that only a message could have stopped is not owned.
+    pub owner: Option<Owner>,
+}
+
+/// `[channels.NAME.owner]`: `run` is prepended to the channel's `run`, so the deploy happens
+/// only inside it (it must run the rest of its arguments, and refuse without running them);
+/// `pass` names variables copied from Edition's own environment into that step (who the caller
+/// is, for the owner check), shown by name only. Or `none = "why"`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owner {
+    #[serde(default)]
+    pub run: Vec<String>,
+    #[serde(default)]
+    pub pass: Vec<String>,
+    pub none: Option<String>,
 }
 
 /// Limits on the tree a deploy's checks run on (`[check_tree]`). A tree over any of them
@@ -696,10 +715,27 @@ pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<Ru
 
 /// Channel kinds that are review or testing tracks, where a release candidate may go.
 pub const REVIEW_KINDS: &[&str] = &["testflight", "play-testing", "store-review", "beta"];
+/// What `owner.pass` may copy in: variables that say who is calling (a session, a harness, a
+/// host, a terminal), never a credential, a loader or a shell setting.
+pub const OWNER_PASS_SUFFIXES: &[&str] =
+    &["_SESSION", "_SESSION_ID", "_THREAD_ID", "_CONVERSATION_ID", "_HARNESS", "_HOST", "_PANE", "SSH_TTY"];
+/// Stores take a submission and keep every one; they are not a service one owner changes.
+pub const STORE_KINDS: &[&str] = &["app-store", "play-production"];
 
 /// Placeholders a command may use, each as a whole argument or environment value.
 /// Commands get the verified commit, never a ref name that could move.
-pub const PLACEHOLDERS: &[&str] = &["commit", "version", "build", "channel", "target"];
+pub const PLACEHOLDERS: &[&str] = &["commit", "version", "build", "channel", "target", "target_host"];
+
+/// A target's host, for an owner check keyed by it: the host of a URL, lower-cased, else the
+/// target itself when it is one lower-case word.
+pub fn target_host(target: &str) -> Option<String> {
+    let t = target.trim().to_ascii_lowercase();
+    let rest = t.split_once("://").map_or(t.as_str(), |(_, r)| r);
+    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("").trim_end_matches('.');
+    let ok = !host.is_empty()
+        && host.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'));
+    ok.then(|| host.to_string())
+}
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
 
@@ -927,6 +963,46 @@ impl Loaded {
                 errs.push(format!("channel `{name}`: names use lowercase letters, digits and hyphens"));
             }
             check_cmd(&format!("channel {name} run"), &ch.run, &ch.env, &mut errs);
+            let exclusive = ch.tier != Tier::Dev
+                && !ch.is_registry()
+                && !REVIEW_KINDS.contains(&ch.kind.as_str())
+                && !STORE_KINDS.contains(&ch.kind.as_str());
+            match &ch.owner {
+                None if exclusive => errs.push(format!(
+                    "channel {name}: a {} {} has one owner at a time: add [channels.{name}.owner] with `run` (the owner check the deploy runs inside) or `none = \"why\"`",
+                    ch.tier.name(),
+                    ch.kind
+                )),
+                None => {}
+                Some(o) => {
+                    let reason = o.none.as_deref().map(str::trim).unwrap_or("");
+                    match (o.run.is_empty(), o.none.is_some()) {
+                        (false, true) | (true, false) => errs.push(format!(
+                            "channel {name}: owner takes either `run` or `none = \"why\"`, one of them"
+                        )),
+                        (true, true) if reason.is_empty() => {
+                            errs.push(format!("channel {name}: owner.none says why no owner is needed"))
+                        }
+                        _ => {}
+                    }
+                    if o.none.is_some() && !o.pass.is_empty() {
+                        errs.push(format!("channel {name}: owner.pass goes with owner.run"));
+                    }
+                    check_cmd(&format!("channel {name} owner"), &o.run, &BTreeMap::new(), &mut errs);
+                    if o.run.iter().any(|a| a == "{target_host}") && target_host(&ch.target).is_none() {
+                        errs.push(format!("channel {name}: {{target_host}} needs a target with a host name"));
+                    }
+                    for v in &o.pass {
+                        let ok = v.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+                            && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                            && !v.starts_with("EDITION_")
+                            && OWNER_PASS_SUFFIXES.iter().any(|x| v.ends_with(x));
+                        if !ok || ch.env.contains_key(v) {
+                            errs.push(format!("channel {name}: owner.pass `{v}` must name who is calling (a variable ending in {}) that the channel does not set", OWNER_PASS_SUFFIXES.join(", ")));
+                        }
+                    }
+                }
+            }
             if let Some(ProbeEnv::Same(s)) = &ch.probe_env {
                 if s != PROBE_ENV_CHANNEL {
                     errs.push(format!(

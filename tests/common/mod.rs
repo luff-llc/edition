@@ -169,6 +169,7 @@ target = "https://staging.example.com"
 checks = ["unit"]
 run = ["scripts/record.sh", "staging-deploys.txt", "{commit}"]
 probe = ["true"]
+owner = { none = "a test fixture with one writer" }
 
 [channels.production-home]
 tier = "prod"
@@ -176,6 +177,7 @@ kind = "home"
 target = "https://home.example.com"
 approval = "owner"
 run = ["scripts/record.sh", "prod-deploys.txt", "{commit}"]
+owner = { none = "a test fixture with one writer" }
 
 [channels.store-review]
 tier = "prod"

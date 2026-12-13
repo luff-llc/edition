@@ -1494,12 +1494,14 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let tag = verdict.tag.clone().unwrap_or_default();
     let build_label = build.clone();
     let build = build.unwrap_or_default();
+    let host = crate::config::target_host(&ch.target).unwrap_or_default();
     let vals: Vec<(&str, &str)> = vec![
         ("commit", &commit),
         ("version", &version),
         ("build", &build),
         ("channel", channel),
         ("target", &ch.target),
+        ("target_host", &host),
     ];
     let title = format!("Deploy {r} ({}) to {channel} [{} tier, {}]", short(&commit), ch.tier.name(), ch.target);
     let mut plan = Plan::new(&title, &l.cfg.remote);
@@ -1522,6 +1524,11 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     }
     if let Some(a) = &c.approved_by {
         plan.fact("approved-by", a);
+    }
+    match ch.owner.as_ref() {
+        Some(o) if !o.run.is_empty() => plan.fact("owner-check", &o.run.join(" ")),
+        Some(o) => plan.fact("owner", &format!("none: {}", o.none.clone().unwrap_or_default())),
+        None => {}
     }
     let pins = policy::pins(l, &c.git, Some(&commit), view.online());
     for p in &pins {
@@ -1583,6 +1590,19 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         let mut run =
             cmd_step(c, kind, &format!("{} {} to {}", ch.kind, short(&commit), ch.target), &ch.run, &ch.env, &vals)?;
         run.dest = Some(ch.target.clone());
+        // The deploy runs inside the owner check: it refuses, and nothing runs, unless this
+        // caller is the target's owner. The check sees who the caller is through `pass`.
+        if let Some(o) = ch.owner.as_ref().filter(|o| !o.run.is_empty()) {
+            let (argv, shown) = expand_cmd(c, &o.run, &vals)?;
+            run.argv = argv.into_iter().chain(run.argv).collect();
+            run.shown = shown.into_iter().chain(run.shown).collect();
+            run.template = o.run.iter().cloned().chain(run.template).collect();
+            for k in &o.pass {
+                if let Ok(v) = std::env::var(k) {
+                    run.env.push((k.clone(), v));
+                }
+            }
+        }
         match ch.tier {
             Tier::Staging => run
                 .expects

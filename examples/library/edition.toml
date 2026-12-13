@@ -51,6 +51,7 @@ public = true
 # The home server's deploy script on this machine. Set EDITION_VAR_DEPLOY_SCRIPT;
 # it is printed by name and never recorded.
 deploy_script = ""
+owner_check = ""     # per machine: EDITION_VAR_OWNER_CHECK
 # A token that can publish to, and read from, the package registry.
 # Set EDITION_VAR_NPM_TOKEN; printed by name, never recorded.
 npm_token = ""
@@ -74,6 +75,11 @@ checks = ["test"]
 run = ["{var.deploy_script}", "release", "{commit}"]
 env = { HOME_SITE = "staging" }
 probe = ["curl", "-fsS", "https://staging.example.com/healthz"]
+# One session owns the staging home at a time. The deploy runs inside the owner check,
+# which refuses (and runs nothing) unless the caller owns the host; `pass` tells it who
+# the caller is. Any owner tool that runs the rest of its arguments works here.
+owner.run = ["{var.owner_check}", "{target_host}", "--commit", "{commit}", "--"]
+owner.pass = ["OWNER_SESSION"]
 
 [channels.production-home]
 tier = "prod"
@@ -85,6 +91,8 @@ checks = ["test"]
 run = ["{var.deploy_script}", "release", "{commit}"]
 env = { HOME_SITE = "production" }
 probe = ["curl", "-fsS", "https://home.example.com/healthz"]
+owner.run = ["{var.owner_check}", "{target_host}", "--commit", "{commit}", "--"]
+owner.pass = ["OWNER_SESSION"]
 
 # Publishes @inkwell/core from the release tag; its build is its version, so no --build.
 # A probe gets no credentials unless it asks: `probe_env = "channel"` lends it the

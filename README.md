@@ -155,6 +155,15 @@ deploy_script = ""   # per machine: EDITION_VAR_DEPLOY_SCRIPT (printed by name o
 public = true        # pushes are scanned for internal notes first
 ```
 
+A running service on the staging or prod tier (any kind but a registry, a review kind or a
+store) has one owner at a time, and its channel says how that is enforced:
+`owner = { run = [...], pass = [...] }` puts the deploy inside an owner check. Edition runs
+`run` followed by the channel's own `run`, so the check must run the rest of its arguments
+and must refuse, running nothing, unless the caller owns the target. `{target_host}` is the
+target's host. `pass` names variables copied from Edition's own environment into that step,
+shown by name only, so the check can tell who is calling. A channel
+that needs none says why: `owner = { none = "only one machine can reach it" }`.
+
 Commands are argument lists, run directly. A placeholder (`{commit}`, `{version}`,
 `{var.NAME}`, ...) must be a whole argument or environment value; `sh -c` is rejected.
 Full examples for a fictional library with a home server and a fictional two-platform
