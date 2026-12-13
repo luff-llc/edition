@@ -227,7 +227,7 @@ fn other_kinds_and_prerelease_versions_still_need_a_build_label() {
     let p = registry(
         "reg-kinds",
         "",
-        "[channels.home-js]\ntier = \"prod\"\nkind = \"home\"\ntarget = \"https://home.example.com\"\nplatform = \"js\"\nrun = [\"true\"]\n\n[channels.npm-next]\ntier = \"staging\"\nkind = \"registry\"\ntarget = \"https://npm.example.com\"\nplatform = \"js\"\nrun = [\"true\"]\n",
+        "[channels.home-js]\ntier = \"prod\"\nkind = \"home\"\ntarget = \"https://home.example.com\"\nplatform = \"js\"\nrun = [\"true\"]\nowner = { none = \"a test fixture\" }\n\n[channels.npm-next]\ntier = \"staging\"\nkind = \"registry\"\ntarget = \"https://npm.example.com\"\nplatform = \"js\"\nrun = [\"true\"]\n",
         &|_| {},
     );
     let home = edition_env(&p.work, &["deploy", "home-js", "v0.6.0"], &TOKEN);
