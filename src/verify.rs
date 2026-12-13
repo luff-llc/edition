@@ -378,7 +378,7 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
             )),
             _ => {}
         }
-        if e.action != "deploy" {
+        if e.action != "deploy" && e.action != "record" {
             continue;
         }
         let Some(ch_name) = &e.channel else { continue };

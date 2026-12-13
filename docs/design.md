@@ -503,6 +503,13 @@ written.
   unreconciled, every new outward plan is refused, and `edition ledger reconcile` (a dry
   run, then the receipt) publishes it without running anything again;
   `reconcile --abandon` records it as `abandoned` instead.
+- **Deploys made without Edition.** `edition ledger record <channel> <ref> --note <text>`
+  (a dry run, then the receipt) runs nothing and appends an entry with the action
+  `record` for a staging channel, for a commit on the remote main branch: for example a
+  placeholder put up by hand before the channel's command can build anything. `status`
+  shows it as `deployed without Edition` until Edition deploys there; the `requires` gate
+  and `promote` count only `deploy` entries, so a record is never readiness evidence.
+  Prod-tier channels are refused.
 - **Results.** `ok`: the step and everything after it succeeded. `partial`: the outward
   step succeeded and a later step (a probe, a Concordance record) failed, or a later
   outward step was stopped. `failed`: the outward step failed, a check before it failed,

@@ -30,6 +30,8 @@ USAGE
   edition ledger [--channel C]           print the ledger (from the ledger branch)
   edition ledger migrate                 move an in-tree ledger file to the ledger branch
   edition ledger reconcile [--abandon]   publish outcomes a crash or outage left unpublished
+  edition ledger record <channel> <ref> --note <text>
+                                         record a staging deploy made without Edition
   edition --version | --help
 
 OPTIONS
@@ -244,6 +246,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         "ledger" => match p.get(1).map(String::as_str) {
             Some("migrate") => commands::ledger_migrate(&ctx),
             Some("reconcile") => commands::ledger_reconcile(&ctx, o.abandon),
+            Some("record") => commands::ledger_record(&ctx, need(p, 2, "channel")?, need(p, 3, "ref")?),
             Some(other) => Err(format!("unknown ledger step {other}")),
             None => commands::ledger_cmd(&ctx, o.channel.as_deref()),
         },

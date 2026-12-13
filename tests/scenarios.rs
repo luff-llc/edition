@@ -727,3 +727,19 @@ fn the_examples_are_valid_configurations() {
         assert!(loaded.is_ok(), "{ex}: {:?}", loaded.err());
     }
 }
+
+#[test]
+fn a_staging_deploy_made_without_edition_is_recorded_but_never_counts_as_one() {
+    let (_root, work) = project("record", BASE_CONFIG, "0.6.0-dev");
+    let note = ["--note", "placeholder page put up by hand"];
+    let prod = edition(&work, &["ledger", "record", "production-home", "main", note[0], note[1]]);
+    assert_eq!(prod.code, 1, "{}", prod.all());
+    assert!(prod.stderr.contains("only a staging channel"), "{}", prod.stderr);
+    let ok = apply(&work, &["ledger", "record", "staging-home", "main", note[0], note[1]]);
+    assert_eq!(ok.code, 0, "{}", ok.all());
+    assert!(edition(&work, &["status"]).stdout.contains("current, deployed without Edition"));
+    assert!(ledger_text(&work).contains("deployed without Edition: placeholder page put up by hand"));
+    let promote = edition(&work, &["promote", "staging-home", "production-home"]);
+    assert_eq!(promote.code, 1, "{}", promote.all());
+    assert!(promote.stderr.contains("records nothing on staging-home"), "{}", promote.stderr);
+}

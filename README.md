@@ -83,6 +83,7 @@ edition hooks install --apply          # pre-push: content check, versions, pins
 edition ledger --channel staging-home
 edition ledger migrate                 # move an in-tree ledger file to the ledger branch
 edition ledger reconcile               # publish an outcome a crash or outage left pending
+edition ledger record staging <ref> --note "..."  # a staging deploy made by hand (never a gate)
 edition --version
 ```
 

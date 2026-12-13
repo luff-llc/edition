@@ -620,19 +620,25 @@ pub fn status(c: &Ctx) -> Res {
         crate::say!("line   none");
     }
     let entries = c.entries(Some(&view))?;
-    let current = ledger::current_by_channel(&entries);
     crate::say!("\nchannels:");
     for (name, ch) in &l.cfg.channels {
-        let held = current
+        // The latest deploy, or deploy made without Edition (`ledger record`).
+        let held = entries
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, e)| {
+            .rev()
+            .find(|e| {
+                e.channel.as_deref() == Some(name.as_str())
+                    && e.result == "ok"
+                    && matches!(e.action.as_str(), "deploy" | "record")
+            })
+            .map(|e| {
                 let freshness = match (ch.tier, view.branch(&l.cfg.main)) {
                     (Tier::Staging, Some(tip)) if tip == e.commit => ", current",
                     (Tier::Staging, Some(_)) => ", behind main",
                     _ => "",
                 };
-                format!("{} ({}) {}{freshness}", e.ref_, short(&e.commit), e.at)
+                let how = if e.action == "record" { ", deployed without Edition" } else { "" };
+                format!("{} ({}) {}{freshness}{how}", e.ref_, short(&e.commit), e.at)
             })
             .unwrap_or_else(
                 || if ch.tier == Tier::Dev { "not recorded (dev)".into() } else { "nothing recorded".into() },
@@ -1986,6 +1992,100 @@ pub fn ledger_reconcile(c: &Ctx, abandon: bool) -> Res {
                 }
                 pending.remove(key)?;
             }
+            Ok(0)
+        }
+    }
+}
+
+/// Records on the ledger that a staging channel holds a commit which was put there
+/// without Edition (a first deploy made by hand, before the channel's command could
+/// build anything). Nothing is run. The entry's action is `record`, never `deploy`: the
+/// `requires` gate and `promote` count only deploys Edition ran, so a record never
+/// stands as readiness evidence. Production is refused; its deploys always run here.
+pub fn ledger_record(c: &Ctx, channel: &str, r: &str) -> Res {
+    let l = &c.l;
+    let ch = l.cfg.channels.get(channel).ok_or_else(|| format!("no channel `{channel}`"))?;
+    let mut problems = c.input_problems();
+    if ch.tier != Tier::Staging {
+        problems.push(format!(
+            "channel {channel} is {} tier: only a staging channel's out-of-band deploy can be recorded",
+            ch.tier.name()
+        ));
+    }
+    if c.note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        problems.push("say what was deployed and how with --note <text>".into());
+    }
+    if !valid_ref(r) {
+        problems.push(format!("{r:?} is not a valid ref name"));
+    }
+    problems.extend(c.clean_problems());
+    if !problems.is_empty() {
+        return refuse(&problems);
+    }
+    let view = c.live_view()?;
+    let Some(commit) = c.git.resolve(r).filter(|x| valid_commit(x)) else {
+        return refuse(&[format!("{r} is not a commit here; fetch first")]);
+    };
+    let main_tip = view.branch(&l.cfg.main).unwrap_or_default().to_string();
+    if main_tip.is_empty() || !c.git.is_ancestor(&commit, &main_tip) {
+        return refuse(&[format!("{} is not on {}/{}", short(&commit), l.cfg.remote, l.cfg.main)]);
+    }
+    // A record says what the channel holds now, so it may not go behind what it holds.
+    let entries = c.entries(Some(&view))?;
+    let held = entries.iter().rev().find(|e| {
+        e.channel.as_deref() == Some(channel) && e.result == "ok" && matches!(e.action.as_str(), "deploy" | "record")
+    });
+    if let Some(h) = held.filter(|h| h.commit != commit && c.git.is_ancestor(&commit, &h.commit)) {
+        return refuse(&[format!(
+            "{channel} already holds {} ({}), which is newer than {}",
+            h.ref_,
+            short(&h.commit),
+            short(&commit)
+        )]);
+    }
+    let title = format!("Record that {channel} holds {} ({}), deployed without Edition", r, short(&commit));
+    let mut plan = Plan::new(&title, &l.cfg.remote);
+    if let Err(e) = c.bind(&mut plan, &view) {
+        return refuse(&[e]);
+    }
+    for (k, v) in [("action", "record"), ("channel", channel), ("ref", r), ("commit", &commit)] {
+        plan.fact(k, v);
+    }
+    let mut e = c.base_entry("record", r, &commit);
+    e.id = format!("{}/{channel}/{}/record", e.at, short(&commit));
+    e.channel = Some(channel.into());
+    e.tier = Some(ch.tier.name().into());
+    e.target = Some(ch.target.clone());
+    e.result = "ok".into();
+    e.note = c.note.as_ref().map(|n| format!("deployed without Edition: {n}"));
+    let (allowed, blocked) = match c.ledger_findings(&plan, std::slice::from_ref(&e)) {
+        Ok(x) => x,
+        Err(err) => return refuse(&[err]),
+    };
+    if !blocked.is_empty() {
+        return refuse(&blocked);
+    }
+    for (id, text) in allowed {
+        plan.fact("allowed-ledger-finding", &id);
+        plan.allowed_findings.push(id);
+        e.overrides.push(text);
+    }
+    plan.fact("note", e.note.as_deref().unwrap_or_default());
+    plan.steps.push(Step::note(&format!(
+        "record {channel} = {} (action `record`: shown by status, never counted by `requires` or `promote`)",
+        short(&commit)
+    )));
+    let digest = c.config_digest()?;
+    let used = c.receipt_used();
+    plan.run_path = l.run_path();
+    plan.tool_env = c.git.env.clone();
+    let mut no_steps = |_: &[steps::Outcome]| -> Result<(), String> { Ok(()) };
+    match steps::execute(&plan, &c.mode, &c.git, &l.root, &digest, l.receipt_ttl(), &used, &mut no_steps)? {
+        Ran::DryRun => Ok(0),
+        Ran::Ran { receipt, .. } => {
+            let mut e = e;
+            e.receipt = receipt;
+            c.record(&e, &plan)?;
             Ok(0)
         }
     }
