@@ -1110,6 +1110,11 @@ fn per_machine_path_entries_follow_the_rules_are_shown_and_bound() {
     // The local file itself must not be writable by others or relative.
     write_local(&work, "[run]\npath_prepend = [\"relative/bin\"]\n");
     assert_eq!(edition(&work, &["status"]).code, 2);
+    // A local entry names a directory on this machine: a missing one is refused, not dropped.
+    write_local(&work, &format!("[run]\npath_prepend = [\"{canon}-missing\"]\n"));
+    let missing = edition(&work, &["status"]);
+    assert_eq!(missing.code, 2, "{}", missing.all());
+    assert!(missing.stderr.contains("is not a directory on this machine"), "{}", missing.stderr);
     write_local(&work, &format!("[run]\npath_prepend = [\"{canon}\"]\n"));
     std::fs::set_permissions(work.join(".edition/local.toml"), std::fs::Permissions::from_mode(0o666)).expect("chmod");
     let open = edition(&work, &["status"]);

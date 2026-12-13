@@ -296,7 +296,10 @@ trust_group_writable = []
 
 The entries follow exactly the same directory rule as `[run] path`, with this file's
 `trust_group_writable` added to the committed one; a failing entry refuses the
-configuration. The file and `.edition/` must be owned by the user, not be links, and not
+configuration, and so does one that is not a directory on this machine (a committed
+`[run] path` entry that does not exist is dropped instead). Homebrew's `/opt/homebrew/bin`
+is writable by the `admin` group, so it is used only when listed in this file's
+`trust_group_writable`. The file and `.edition/` must be owned by the user, not be links, and not
 be writable by group or others, and Edition refuses the file if git tracks it or does not
 ignore it (Edition writes `.edition/.gitignore` when it creates the directory). Plans print `local path entries: ...`, and the entries
 are part of the plan hash, so a receipt still binds what will run.
@@ -618,7 +621,7 @@ offset. Edition never reads it back.
 | `changelog` | the changelog read for in-flight work (default `CHANGELOG.md`; a relative path inside the repository) |
 | `[platforms.P] build_file`, `build_pattern`, `concordance` | per-platform build number; the platform's name in Concordance |
 | `[checks.C] kind`, `run`, `env`, `note` | `command` or `parity` |
-| `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version |
+| `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `needs`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version. `needs` lists programs the commands start by themselves (`bun` started by a script, `{var.wrangler}`); each must resolve on the commands' `PATH` when the plan is made, or the plan is refused before a receipt is issued |
 | `[repos.R] path`, `remote`, `final_tag` | another repository that pins point into |
 | `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency |
 | `[remotes.R] public` | marks a remote for the content check |

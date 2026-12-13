@@ -106,8 +106,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--abandon" => o.abandon = true,
             "--line" if o.pos == ["run"] => o.run_line = Some(val(a)?),
             "--every" if o.pos == ["run"] => {
-                o.run_every = Some(val(a)?.parse::<u64>().ok().filter(|&s| s > 0)
-                    .ok_or("--every needs a positive whole number of seconds")?);
+                o.run_every = Some(
+                    val(a)?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&s| s > 0)
+                        .ok_or("--every needs a positive whole number of seconds")?,
+                );
             }
             "--" if o.pos == ["run"] => {
                 o.run_command.extend(it.cloned());
@@ -180,7 +185,9 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         } else if o.pos == ["run"] && !o.run_command.is_empty() {
             &o.run_command
         } else {
-            return Err("usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into());
+            return Err(
+                "usage: edition check or edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]".into()
+            );
         };
         let result = crate::run::on_line(&l, git, o.run_line, o.run_every.unwrap_or(60), command);
         return Ok(result.unwrap_or_else(|reason| {

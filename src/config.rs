@@ -169,6 +169,11 @@ pub struct Channel {
     /// takes it: a readiness gate with recorded evidence, never a date.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Programs the run or probe command starts by itself (such as `bun` started by a
+    /// script, or `{var.wrangler}`). Each must resolve on the commands' `PATH` when the
+    /// plan is made, so a missing tool refuses the plan before a receipt is issued.
+    #[serde(default)]
+    pub needs: Vec<String>,
     pub note: Option<String>,
 }
 
@@ -625,10 +630,11 @@ pub struct RunPath {
 
 /// Resolves `[run] path` (or the default) into the `PATH` every command runs with.
 /// A leading `~/` needs `HOME` to be absolute and free of `:`. Every entry must end up
-/// absolute, without `:`, canonical, and not writable by others; entries that do not
-/// exist are dropped. Planning runs git before any receipt exists, so this is checked
-/// before anything runs.
-pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<RunPath, String> {
+/// absolute, without `:`, canonical, and not writable by others. Entries that do not
+/// exist are dropped, unless `need_all` (the per-machine entries of `.edition/local.toml`,
+/// which name directories on this machine): then a missing one is refused. Planning runs
+/// git before any receipt exists, so this is checked before anything runs.
+pub fn checked_run_path(configured: Option<&str>, trust: &[String], need_all: bool) -> Result<RunPath, String> {
     let p = configured.unwrap_or(crate::steps::DEFAULT_PATH);
     let mut out = RunPath::default();
     let mut dirs: Vec<String> = Vec::new();
@@ -644,16 +650,18 @@ pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<Ru
             None => d.to_string(),
         };
         if !expanded.starts_with('/') || expanded.contains(':') {
-            return Err(format!("run.path entry {expanded:?} must be an absolute directory"));
+            return Err(format!("run.path entry {expanded:?} must be an absolute directory (or one under ~/)"));
         }
-        let canon = match std::fs::canonicalize(&expanded) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let meta = std::fs::metadata(&canon).map_err(|e| format!("run.path entry {expanded}: {e}"))?;
-        if !meta.is_dir() {
+        let found = std::fs::canonicalize(&expanded).ok().and_then(|c| {
+            let m = std::fs::metadata(&c).ok().filter(|m| m.is_dir())?;
+            Some((c, m))
+        });
+        let Some((canon, meta)) = found else {
+            if need_all {
+                return Err(format!("run.path entry {d:?} ({expanded}) is not a directory on this machine"));
+            }
             continue;
-        }
+        };
         let mut used = Vec::new();
         let mut check = || -> Result<(), Untrusted> {
             trusted_dir(&canon, &meta, true, trust, &mut used)?;
@@ -746,13 +754,13 @@ impl Loaded {
         let local = load_local(&loaded.root)?.unwrap_or_default();
         let mut trust = loaded.cfg.run.trust_group_writable.clone();
         trust.extend(local.run.trust_group_writable.iter().cloned());
-        let rp =
-            checked_run_path(loaded.cfg.run.path.as_deref(), &trust).map_err(|e| format!("{}: {e}", path.display()))?;
+        let rp = checked_run_path(loaded.cfg.run.path.as_deref(), &trust, false)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         // Local entries follow exactly the same rule as configured ones, and are refused,
         // never skipped, when they fail it.
         let local_err = |e: String| format!("{LOCAL_FILE}: {e}");
-        let pre = checked_run_path(Some(&local.run.path_prepend.join(":")), &trust).map_err(local_err)?;
-        let post = checked_run_path(Some(&local.run.path_append.join(":")), &trust).map_err(local_err)?;
+        let pre = checked_run_path(Some(&local.run.path_prepend.join(":")), &trust, true).map_err(local_err)?;
+        let post = checked_run_path(Some(&local.run.path_append.join(":")), &trust, true).map_err(local_err)?;
         let mut dirs: Vec<String> = Vec::new();
         for part in [&pre.path, &rp.path, &post.path] {
             for d in part.split(':').filter(|d| !d.is_empty()) {
@@ -944,6 +952,19 @@ impl Loaded {
             }
             if ch.run.is_empty() {
                 errs.push(format!("channel {name}: run must name the command that performs it"));
+            }
+            for n in &ch.needs {
+                let var =
+                    whole_placeholder(n).and_then(|v| v.strip_prefix("var.")).is_some_and(|v| c.vars.contains_key(v));
+                if !var
+                    && (n.is_empty()
+                        || n.contains(['/', '{', '}'])
+                        || n.chars().any(|x| x.is_whitespace() || x.is_control()))
+                {
+                    errs.push(format!(
+                        "channel {name}: needs {n:?} must be a program name or a {{var.NAME}} from [vars]"
+                    ));
+                }
             }
             for ck in &ch.checks {
                 if !c.checks.contains_key(ck) {

@@ -1610,6 +1610,29 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         Ok(s) => s,
         Err(e) => return refuse(&[format!("channel {channel}: {e}")]),
     };
+    // Programs the commands start by themselves resolve now, before any receipt exists.
+    let mut missing = Vec::new();
+    for need in &ch.needs {
+        let found = expand_cmd(c, std::slice::from_ref(need), &vals).and_then(|(argv, shown)| {
+            let prog = argv.into_iter().next().unwrap_or_default();
+            steps::resolve_program(&prog, &l.root, &l.run_path()).map(|p| (p, shown))
+        });
+        match found {
+            Ok((p, shown)) => {
+                let shown = shown.into_iter().next().unwrap_or_default();
+                plan.fact("needs", &format!("{need} {}", p.display()));
+                if shown.starts_with("<var.") {
+                    plan.remarks.push(format!("needs {shown}: found"));
+                } else {
+                    plan.remarks.push(format!("needs {need}: {}", p.display()));
+                }
+            }
+            Err(e) => missing.push(format!("channel {channel} needs {need}: {e}")),
+        }
+    }
+    if !missing.is_empty() {
+        return refuse(&missing);
+    }
     let run_index =
         steps_list.iter().position(|s| s.kind == Kind::Outward || (dev && s.kind == Kind::Local)).unwrap_or(0);
     let concordance_platform = ch
