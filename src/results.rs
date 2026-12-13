@@ -211,7 +211,11 @@ pub fn request_id(flag: Option<String>) -> Option<String> {
 // ---------------------------------------------------------------- the key
 
 fn repo_dir(l: &Loaded, git: &Git) -> Result<(PathBuf, String), String> {
-    let top = PathBuf::from(git.run(&["rev-parse", "--show-toplevel"])?);
+    use std::os::unix::ffi::OsStrExt;
+    // Only git's own line end is removed: a folder name may end in spaces.
+    let out = git.run_bytes(&["rev-parse", "--show-toplevel"])?;
+    let out = out.strip_suffix(b"\n").unwrap_or(&out);
+    let top = PathBuf::from(std::ffi::OsStr::from_bytes(out));
     let top = top.canonicalize().unwrap_or(top);
     let dir = l.root.strip_prefix(&top).unwrap_or(Path::new("")).to_string_lossy().into_owned();
     Ok((top, dir))
@@ -329,6 +333,9 @@ fn walk_repo(git: &Git, top: &Path, hash: &mut crate::util::StreamHash, depth: u
                 let sub = Git { dir: full.clone(), env: git.env.clone() };
                 frame(hash, sub.run(&["rev-parse", "HEAD"]).unwrap_or_default().as_bytes());
                 walk_repo(git, &full, hash, depth + 1)?;
+            } else {
+                // Not initialised: whatever is there is still what the command reads.
+                walk_path(&full, rel, hash)?;
             }
             frame(hash, b"end submodule");
             continue;
@@ -764,6 +771,9 @@ pub struct Plan {
     context: BTreeMap<String, String>,
     /// `edition check`: a clean pass here is a release record for the line's commit.
     release: Option<String>,
+    /// Standard input carries data, decided once: it is passed through and nothing is kept.
+    pub stdin_data: bool,
+    product: String,
 }
 
 /// Whether standard input carries data (a pipe or a file), which no key can describe.
@@ -791,7 +801,8 @@ impl Plan {
                 None
             }
         };
-        let parts = if stdin_carries_data() {
+        let stdin_data = stdin_carries_data();
+        let parts = if stdin_data {
             crate::warn!("edition: standard input carries data, which no key describes, so nothing is reused or kept");
             None
         } else {
@@ -812,16 +823,28 @@ impl Plan {
             _ => None,
         };
         let clean = parts.as_ref().map_or_else(|| clean(git), |p| p.clean);
-        Ok(Plan { parts, argv: argv.to_vec(), clean, store, ask, context, release })
+        // A new check of the line's commit supersedes its release record until it passes.
+        if let (Some(id), Some(store)) = (&release, &store) {
+            store.forget_release(id)?;
+        }
+        Ok(Plan {
+            parts,
+            argv: argv.to_vec(),
+            clean,
+            store,
+            ask,
+            context,
+            release,
+            stdin_data,
+            product: l.cfg.product.clone(),
+        })
     }
 
     /// A release-bound check that did not pass and stay kept leaves no release record.
     pub fn settle_release(&self, kept_pass: bool) -> Result<(), String> {
         match (&self.release, &self.store, kept_pass) {
             (Some(id), Some(store), false) => store.forget_release(id),
-            (Some(id), None, false) => {
-                Store::open(self.parts.as_ref().map_or("", |p| &p.product)).and_then(|s| s.forget_release(id))
-            }
+            (Some(id), None, false) => Store::open(&self.product).and_then(|s| s.forget_release(id)),
             _ => Ok(()),
         }
     }
@@ -881,11 +904,6 @@ impl Plan {
 
     /// Records that `reused` answered this request, and says so.
     pub fn reused(&self, reused: &Outcome, commit: &str) -> Result<(), String> {
-        if let (Some(store), Some(id), true) = (&self.store, &self.release, reused.clean) {
-            // The same key holds the same line and commit, so the pass stands for it again.
-            store.check()?;
-            crate::steps::write_private(&store.dir.join(format!("release-{id}")), &format!("{}\n", reused.key))?;
-        }
         if let Some(store) = &self.store {
             store.log(
                 &reused.key,
@@ -899,6 +917,11 @@ impl Plan {
                     run: reused.run.clone(),
                 },
             )?;
+            if let (Some(id), true) = (&self.release, reused.clean) {
+                // The same key holds the same line and commit, so the pass stands for it again.
+                store.check()?;
+                crate::steps::write_private(&store.dir.join(format!("release-{id}")), &format!("{}\n", reused.key))?;
+            }
         }
         crate::warn!(
             "edition: reused the passing result {} from {} by {} on {} ({:.0} s not run again); --fresh runs it again",
@@ -965,7 +988,7 @@ impl Plan {
         )?;
         if !same {
             let what = match &after {
-                Ok(p) if head != commit => format!("HEAD is {} now", &head[..head.len().min(8)]),
+                Ok(_) if head != commit => format!("HEAD is {} now", &head[..head.len().min(8)]),
                 Ok(p) => p.differences(parts).join("; "),
                 Err(e) => e.clone(),
             };

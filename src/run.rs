@@ -89,6 +89,14 @@ pub fn anywhere(config: &Loaded, git: Git, command: &[String], ask: Ask) -> Resu
     supervise(config, git, &head, None, command, ask, false)
 }
 
+/// What an enclosing `edition run` told this process, which the command inherits.
+fn inherited_context() -> std::collections::BTreeMap<String, String> {
+    ["EDITION_RUN_LINE", "EDITION_RUN_COMMIT"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().map(|v| (name.to_string(), v)))
+        .collect()
+}
+
 struct Watch {
     line: String,
     url: String,
@@ -105,7 +113,7 @@ fn supervise(
     ask: Ask,
     release: bool,
 ) -> Result<i32, String> {
-    let mut context = std::collections::BTreeMap::new();
+    let mut context = inherited_context();
     if let Some(w) = &watch {
         context.insert("EDITION_RUN_LINE".to_string(), format!("{}:{}", config.cfg.product, w.line));
         context.insert("EDITION_RUN_COMMIT".to_string(), head.to_string());
@@ -151,7 +159,7 @@ fn supervise(
     let start = Instant::now();
     let mut child = Command::new(&command[0]);
     child.args(&command[1..]).current_dir(&config.root).process_group(0);
-    if !crate::results::stdin_carries_data() {
+    if !plan.stdin_data {
         child.stdin(std::process::Stdio::null());
     }
     for (name, value) in &context {

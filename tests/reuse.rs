@@ -265,8 +265,10 @@ fn a_release_tag_needs_a_clean_passing_check_of_the_commit_and_runs_nothing_to_d
         .expect("spawn");
     std::thread::sleep(std::time::Duration::from_millis(800));
     let during = edition(&work, &["tag", "0.6.0"]);
-    assert!(during.stderr.contains("a run of it is in progress"), "{}", during.all());
+    assert_eq!(during.code, 1, "{}", during.all());
+    assert!(during.stderr.contains("no passing `edition check`"), "{}", during.all());
     assert!(fresh.wait_with_output().expect("fresh").status.success());
+    assert_eq!(edition(&work, &["tag", "0.6.0"]).code, 0, "the repeat's pass is the record again");
     std::fs::remove_file(root.join("pause")).expect("rm");
 }
 
@@ -286,7 +288,9 @@ fn hidden_changes_changes_during_a_run_and_a_different_runner_are_never_the_same
 
     // Any file name git can hold is read, and so is a file's whole mode.
     use std::os::unix::ffi::OsStrExt;
-    let odd = std::ffi::OsStr::from_bytes(b"odd \xff name\tx y");
+    // macOS file systems refuse names that are not UTF-8.
+    let odd =
+        std::ffi::OsStr::from_bytes(if cfg!(target_os = "linux") { b"odd \xff name\tx y" } else { b"odd name\tx y" });
     std::fs::write(work.join(odd), "1").expect("odd");
     assert_eq!(edition(&work, &argv).code, 0);
     assert_eq!(runs(&root), 3);

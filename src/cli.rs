@@ -198,7 +198,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
             .unwrap_or_else(|| crate::results::UNNAMED.into());
     let ask = crate::results::Ask {
         fresh: o.fresh,
-        independent_of: o.independent_of.clone(),
+        independent_of: o.independent_of.as_ref().map(|s| s.trim().to_string()),
         request: crate::results::request_id(o.request.clone()),
         by: by.clone(),
     };
