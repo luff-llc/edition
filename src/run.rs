@@ -130,7 +130,11 @@ fn supervise(
     let _held = match decision {
         Decision::Reuse(found) => {
             plan.reused(&found, head)?;
-            return Ok(interruption_exit().unwrap_or(0));
+            if let Some(code) = interruption_exit() {
+                return Ok(code);
+            }
+            plan.restore_release(&found)?;
+            return Ok(0);
         }
         Decision::Interrupted => return Ok(interruption_exit().unwrap_or(130)),
         Decision::Run { held } => held,

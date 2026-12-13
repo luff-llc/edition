@@ -37,7 +37,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Changes whenever the meaning of a key changes, so older results never match.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_KEEP: usize = 4096;
 const SUBMODULE_DEPTH: usize = 4;
@@ -275,6 +275,16 @@ pub fn clean(git: &Git) -> bool {
     let flags = git.run(&["ls-files", "-v"]);
     // Index flags inside submodules hide changes from their status too.
     let nested = git.run(&["submodule", "foreach", "--quiet", "--recursive", "git ls-files -v"]);
+    // A submodule that is not checked out but holds files is not the recorded commit.
+    let exported = git.run(&["submodule", "status", "--recursive"]).map(|out| {
+        out.lines().filter_map(|l| l.strip_prefix('-')).any(|l| {
+            let path = l.split_once(' ').map_or("", |(_, p)| p);
+            std::fs::read_dir(git.dir.join(path)).is_ok_and(|mut d| d.next().is_some())
+        })
+    });
+    if exported != Ok(false) {
+        return false;
+    }
     matches!((status, flags, nested), (Ok(s), Ok(f), Ok(n)) if s.is_empty()
         && f.lines().chain(n.lines()).all(|l| l.starts_with("H ")))
 }
@@ -843,6 +853,16 @@ impl Plan {
         })
     }
 
+    /// A reused clean pass of `edition check` stands for its line's commit again. Called
+    /// last, once the reuse is reported and no signal is pending.
+    pub fn restore_release(&self, reused: &Outcome) -> Result<(), String> {
+        if let (Some(store), Some(id), true) = (&self.store, &self.release, reused.clean) {
+            store.check()?;
+            crate::steps::write_private(&store.dir.join(format!("release-{id}")), &format!("{}\n", reused.key))?;
+        }
+        Ok(())
+    }
+
     /// A release-bound check that did not pass and stay kept leaves no release record.
     pub fn settle_release(&self, kept_pass: bool) -> Result<(), String> {
         match (&self.release, &self.store, kept_pass) {
@@ -920,11 +940,6 @@ impl Plan {
                     run: reused.run.clone(),
                 },
             )?;
-            if let (Some(id), true) = (&self.release, reused.clean) {
-                // The same key holds the same line and commit, so the pass stands for it again.
-                store.check()?;
-                crate::steps::write_private(&store.dir.join(format!("release-{id}")), &format!("{}\n", reused.key))?;
-            }
         }
         crate::warn!(
             "edition: reused the passing result {} from {} by {} on {} ({:.0} s not run again); --fresh runs it again",
