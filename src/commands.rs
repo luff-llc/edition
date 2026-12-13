@@ -949,7 +949,7 @@ fn release_check(c: &Ctx, t: &TagParts, plan: &mut Plan, problems: &mut Vec<Stri
         ));
         return;
     }
-    match crate::results::passing_for_commit(&c.l, &c.git, argv, &t.commit) {
+    match crate::results::passing_for_commit(&c.l, &c.git, argv, &t.line_branch, &t.commit) {
         Ok(found) => {
             plan.remarks.push(format!(
                 "edition check passed on {} (result {}, {} by {} on {})",
@@ -967,8 +967,8 @@ fn release_check(c: &Ctx, t: &TagParts, plan: &mut Plan, problems: &mut Vec<Stri
 
 /// `edition reuse key -- COMMAND`: the key this checkout and machine give the command.
 pub fn reuse_key(l: &Loaded, git: &Git, argv: &[String]) -> Result<i32, String> {
-    let (parts, clean) = crate::results::key(l, git, argv, crate::results::Source::Worktree)?;
-    let out = serde_json::json!({ "key": parts.digest(), "clean": clean, "parts": parts });
+    let parts = crate::results::key(l, git, argv, &Default::default())?;
+    let out = serde_json::json!({ "key": parts.digest(), "clean": crate::results::clean(git), "parts": parts });
     crate::say!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
     Ok(0)
 }

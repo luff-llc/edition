@@ -1,20 +1,24 @@
 //! Verified results, and when an equivalent request reuses one instead of running again.
 //!
-//! A check is the same check when five things match: the source tree the command sees
-//! (tracked files, draft changes, untracked files git does not ignore, and the declared
-//! `[reuse] inputs`), the toolchain, the platform, the declared environment, and the
-//! command itself. Their digest is the result's key. Every run writes a result under
-//! that key, pass or fail, and every request (run or reused) is appended to the key's
-//! request log, so both requests and their decisions stay.
+//! A check is the same check when these match: the bytes of every file the command can
+//! see in the repository (tracked files as they are on disk, draft changes, untracked
+//! files git does not ignore, the bytes behind links, submodules' files, and the declared
+//! `[reuse] inputs`), where in the repository it runs, the toolchain, the platform, the
+//! declared environment, the command, and what Edition tells the command (its line and
+//! commit). Their digest is the result's key. Every run writes a result under that key,
+//! pass or fail, and every request (run or reused) is appended to the key's request log,
+//! so both requests and their decisions stay.
 //!
-//! The rules, each held by a scenario test:
+//! The rules, each held by a scenario test in `tests/reuse.rs`:
 //! - Only a passing, unstopped result is reused. A failure is recorded and run again.
 //! - `--fresh` always runs (a fresh repeat, a probe of a target, a device observation).
-//! - `--independent-of WHO` never reuses a result WHO produced, and refuses when the
-//!   caller is WHO: an independent check by the builder says nothing new.
-//! - Equivalent requests on one machine run once: a second request waits for the
-//!   first and then reuses its result instead of taking a second slot on the machine.
-//! - A release tag needs a passing result for the tag commit's own tree.
+//! - `--independent-of WHO` never reuses a result WHO (or an unnamed producer) made, and
+//!   refuses when the caller is WHO or unnamed.
+//! - Equivalent requests on one machine run once: a second request waits on the key's
+//!   lock (a kernel file lock) and then reuses the first one's result.
+//! - A result is kept only if the source is unchanged when the run ends.
+//! - A release tag needs a passing `edition check` on the tag commit at its line's tip,
+//!   from a clean checkout, and none of it running. Deciding that runs nothing.
 //!
 //! Results live per machine and user (`$EDITION_RESULTS`, else
 //! `$XDG_STATE_HOME/edition/results`, else `~/.local/state/edition/results`), so every
@@ -26,13 +30,17 @@ use crate::git::Git;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Changes whenever the meaning of a key changes, so older results never match.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_KEEP: usize = 4096;
+const SUBMODULE_DEPTH: usize = 4;
 const SHOWN: usize = 12;
 
 /// What a key is made of. Its digest is SHA-256 over its JSON, fields in this order.
@@ -41,9 +49,11 @@ const SHOWN: usize = 12;
 pub struct Parts {
     pub format: u32,
     pub product: String,
-    /// The git tree of what the command sees.
-    pub tree: String,
-    /// The declared ignored inputs whose contents are in `tree`.
+    /// Where the command runs, relative to the repository's top.
+    pub dir: String,
+    /// The digest of every file the command can see, as bytes on disk.
+    pub files: String,
+    /// The declared ignored inputs, whose bytes are in `files`.
     pub inputs: Vec<String>,
     /// Each toolchain probe, and the command's own program, with what it answered.
     pub toolchain: BTreeMap<String, String>,
@@ -51,8 +61,10 @@ pub struct Parts {
     pub platform: BTreeMap<String, String>,
     /// Each declared variable: the digest of its value, or `unset`.
     pub env: BTreeMap<String, String>,
-    /// The command, exactly.
-    pub argv: Vec<String>,
+    /// The digest of the exact argument list.
+    pub command: String,
+    /// What Edition tells the command: `EDITION_RUN_LINE` and `EDITION_RUN_COMMIT`.
+    pub context: BTreeMap<String, String>,
 }
 
 impl Parts {
@@ -77,8 +89,11 @@ impl Parts {
         if self.format != other.format {
             out.push(format!("result format {} then, {} now", other.format, self.format));
         }
-        if self.tree != other.tree {
-            out.push(format!("source tree {} then, {} now", short(&other.tree), short(&self.tree)));
+        if self.files != other.files {
+            out.push(format!("source files {} then, {} now", short(&other.files), short(&self.files)));
+        }
+        if self.dir != other.dir {
+            out.push(format!("directory {} then, {} now", other.dir, self.dir));
         }
         if self.inputs != other.inputs {
             out.push("declared inputs".into());
@@ -87,6 +102,7 @@ impl Parts {
             ("toolchain", &self.toolchain, &other.toolchain),
             ("platform", &self.platform, &other.platform),
             ("environment", &self.env, &other.env),
+            ("line or commit", &self.context, &other.context),
         ] {
             if a != b {
                 out.push(format!("{what} ({})", first(a, b)));
@@ -101,7 +117,11 @@ impl Parts {
 pub struct Outcome {
     pub format: u32,
     pub key: String,
+    /// This run's own id; earlier runs of the key stay under theirs.
+    pub run: String,
     pub parts: Parts,
+    /// The command as it may be shown (URL credentials removed).
+    pub argv: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,7 +131,7 @@ pub struct Outcome {
     /// Who ran it (`--by`, `$EDITION_ACTOR`, git `user.name`).
     pub by: String,
     pub machine: String,
-    /// The commit checked out, and whether the tree was exactly that commit's.
+    /// The commit checked out, and whether the checkout was exactly that commit.
     pub commit: String,
     pub clean: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,18 +157,8 @@ struct Request {
     commit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit: Option<i32>,
-    /// For a reuse: the run it reused.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reused: Option<String>,
-}
-
-/// Where the source comes from.
-#[derive(Clone, Copy)]
-pub enum Source<'a> {
-    /// This checkout as it is, draft changes included.
-    Worktree,
-    /// A commit's own tree (a release tag's evidence).
-    Commit(&'a str),
+    /// The run that ran, or the run whose result was reused.
+    run: String,
 }
 
 /// What a caller asks of the reuse rules.
@@ -160,11 +170,17 @@ pub struct Ask {
     pub by: String,
 }
 
+/// The name Edition records when nobody is named; it never counts as independent.
+pub const UNNAMED: &str = "unknown";
+
 impl Ask {
     /// Refuses an independent check asked of the member it must be independent of.
     pub fn validate(&self) -> Result<(), String> {
         match &self.independent_of {
             Some(who) if who.is_empty() => Err("--independent-of needs the builder's name".into()),
+            Some(_) if self.by == UNNAMED => {
+                Err("an independent check needs your name: pass --by or set EDITION_ACTOR".into())
+            }
             Some(who) if *who == self.by => Err(format!(
                 "you are {who}: an independent check must be run by someone other than {who}. Ask another member to run it"
             )),
@@ -173,7 +189,7 @@ impl Ask {
     }
 
     pub fn accepts(&self, outcome: &Outcome) -> bool {
-        outcome.passed() && self.independent_of.as_ref().is_none_or(|who| outcome.by != *who)
+        outcome.passed() && self.independent_of.as_ref().is_none_or(|who| outcome.by != *who && outcome.by != UNNAMED)
     }
 }
 
@@ -185,13 +201,26 @@ pub fn request_id(flag: Option<String>) -> Option<String> {
 
 // ---------------------------------------------------------------- the key
 
-/// The key for `argv` run on `source`, from the configuration and this machine.
-pub fn key(l: &Loaded, git: &Git, argv: &[String], source: Source) -> Result<(Parts, bool), String> {
+fn repo_dir(l: &Loaded, git: &Git) -> Result<(PathBuf, String), String> {
+    let top = PathBuf::from(git.run(&["rev-parse", "--show-toplevel"])?);
+    let top = top.canonicalize().unwrap_or(top);
+    let dir = l.root.strip_prefix(&top).unwrap_or(Path::new("")).to_string_lossy().into_owned();
+    Ok((top, dir))
+}
+
+/// The key for `argv`, run in this checkout with `context` set, on this machine.
+pub fn key(l: &Loaded, git: &Git, argv: &[String], context: &BTreeMap<String, String>) -> Result<Parts, String> {
     let cfg = &l.cfg.reuse;
-    let (tree, clean) = tree(git, source, &cfg.inputs)?;
+    let (top, dir) = repo_dir(l, git)?;
+    for input in &cfg.inputs {
+        if git.ok(&["ls-files", "--error-unmatch", "--", input]) {
+            return Err(format!("declared input {input} is tracked by git; list only ignored files"));
+        }
+    }
+    let files = files_digest(git, &top, &l.root, &cfg.inputs)?;
     let program = argv.first().ok_or("no command")?;
     let mut toolchain = BTreeMap::new();
-    let probes = if cfg.toolchain.is_empty() { default_toolchain(program) } else { cfg.toolchain.clone() };
+    let probes = if cfg.toolchain.is_empty() { default_toolchain(argv) } else { cfg.toolchain.clone() };
     for probe in &probes {
         toolchain.insert(crate::util::shell_line(probe), run_probe(&l.root, probe)?);
     }
@@ -211,75 +240,151 @@ pub fn key(l: &Loaded, git: &Git, argv: &[String], source: Source) -> Result<(Pa
         };
         env.insert(name, value);
     }
-    let parts = Parts {
+    Ok(Parts {
         format: FORMAT,
         product: l.cfg.product.clone(),
-        tree,
+        dir,
+        files,
         inputs: cfg.inputs.clone(),
         toolchain,
         platform,
         env,
-        argv: argv.to_vec(),
-    };
-    Ok((parts, clean))
+        command: command_id(argv),
+        context: context.clone(),
+    })
 }
 
-/// The tree of what the command sees, through a private index so the real one is
-/// untouched, and whether it is exactly HEAD's tree.
-fn tree(git: &Git, source: Source, inputs: &[String]) -> Result<(String, bool), String> {
-    let index = git.run(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        &format!("edition-index-{}", crate::util::random_hex(8)?),
-    ])?;
-    let _gone = Remove(vec![PathBuf::from(&index), PathBuf::from(format!("{index}.lock"))]);
-    let mut g = git.clone();
-    g.env.push(("GIT_INDEX_FILE".into(), index.clone()));
-    let clean = match source {
-        Source::Worktree => {
-            // Start from the real index so unchanged files are not hashed again.
-            let real = git.run(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-            if std::fs::copy(&real, &index).is_err() {
-                g.run(&["read-tree", "--empty"])?;
+/// Whether the checkout is exactly HEAD: nothing changed, staged, untracked, hidden by
+/// `assume-unchanged` or `skip-worktree`, or changed in a submodule.
+pub fn clean(git: &Git) -> bool {
+    let status = git.run(&["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"]);
+    let flags = git.run(&["ls-files", "-v"]);
+    matches!((status, flags), (Ok(s), Ok(f)) if s.is_empty() && f.lines().all(|l| l.starts_with("H ")))
+}
+
+/// SHA-256 over every path the command can see and the bytes on disk behind it. Git
+/// only names the paths (tracked, plus untracked it does not ignore); the bytes are read
+/// here, so no filter, line-ending rule or index flag can hide a change, and nothing is
+/// written to the repository.
+fn files_digest(git: &Git, top: &Path, root: &Path, inputs: &[String]) -> Result<String, String> {
+    let mut hash = crate::util::StreamHash::new(true);
+    walk_repo(git, top, &mut hash, 0)?;
+    for input in inputs {
+        frame(&mut hash, b"input");
+        let path = root.join(input);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Err(format!("a declared input is missing ({input})"));
+        }
+        walk_path(&path, Path::new(input), &mut hash)?;
+    }
+    Ok(hash.finish())
+}
+
+fn frame(hash: &mut crate::util::StreamHash, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+fn walk_repo(git: &Git, top: &Path, hash: &mut crate::util::StreamHash, depth: usize) -> Result<(), String> {
+    let here = Git { dir: top.to_path_buf(), env: git.env.clone() };
+    let listed = here.run(&["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--stage"])?;
+    let mut entries: BTreeMap<String, bool> = BTreeMap::new();
+    for record in listed.split('\0').filter(|r| !r.is_empty()) {
+        // `--stage` prints "mode object stage\tpath" for tracked paths, the path alone otherwise.
+        let (gitlink, path) = match record.split_once('\t') {
+            Some((meta, path)) if meta.split(' ').count() == 3 => (meta.starts_with("160000 "), path),
+            _ => (false, record),
+        };
+        let seen = entries.entry(path.to_string()).or_insert(false);
+        *seen |= gitlink;
+    }
+    for (path, gitlink) in entries {
+        let full = top.join(&path);
+        if gitlink && full.join(".git").exists() {
+            frame(hash, b"submodule");
+            frame(hash, path.as_bytes());
+            if depth >= SUBMODULE_DEPTH {
+                return Err(format!("submodules nest deeper than {SUBMODULE_DEPTH} at {path}"));
             }
-            g.run(&["add", "--all", "--", ":/"])?;
-            let worktree = g.run(&["write-tree"])?;
-            git.tree("HEAD").is_some_and(|head| head == worktree)
+            walk_repo(git, &full, hash, depth + 1)?;
+            continue;
         }
-        Source::Commit(commit) => {
-            g.run(&["read-tree", &format!("{commit}^{{tree}}")])?;
-            true
-        }
+        walk_path(&full, Path::new(&path), hash)?;
+    }
+    Ok(())
+}
+
+/// Frames one path: a missing file, a link (its target and, when it reaches a file, that
+/// file's bytes), a file (its executable bit and bytes), or a directory's files.
+fn walk_path(full: &Path, shown: &Path, hash: &mut crate::util::StreamHash) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    frame(hash, shown.as_os_str().as_encoded_bytes());
+    let Ok(meta) = std::fs::symlink_metadata(full) else {
+        frame(hash, b"missing");
+        return Ok(());
     };
-    if !inputs.is_empty() {
-        let mut args = vec!["add", "--force", "--"];
-        args.extend(inputs.iter().map(String::as_str));
-        g.run(&args).map_err(|e| format!("a declared input is missing ({e})"))?;
-    }
-    Ok((g.run(&["write-tree"])?, clean))
-}
-
-struct Remove(Vec<PathBuf>);
-impl Drop for Remove {
-    fn drop(&mut self) {
-        for p in &self.0 {
-            let _ = std::fs::remove_file(p);
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(full).map_err(|e| format!("{}: {e}", shown.display()))?;
+        frame(hash, b"link");
+        frame(hash, target.as_os_str().as_encoded_bytes());
+        if std::fs::metadata(full).is_ok_and(|m| m.is_file()) {
+            frame(hash, b"reaches");
+            file_bytes(full, hash)?;
         }
+    } else if meta.is_file() {
+        frame(hash, if meta.permissions().mode() & 0o111 != 0 { b"exec" } else { b"file" });
+        file_bytes(full, hash)?;
+    } else if meta.is_dir() {
+        frame(hash, b"dir");
+        let mut names: Vec<_> = std::fs::read_dir(full)
+            .map_err(|e| format!("{}: {e}", shown.display()))?
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        for name in names {
+            walk_path(&full.join(&name), &shown.join(&name), hash)?;
+        }
+    } else {
+        frame(hash, b"other");
+    }
+    Ok(())
+}
+
+fn file_bytes(path: &Path, hash: &mut crate::util::StreamHash) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    hash.update(&len.to_be_bytes());
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        hash.update(&buf[..n]);
     }
 }
 
-/// Toolchain probes for well-known programs when `[reuse] toolchain` is not set.
-fn default_toolchain(program: &str) -> Vec<Vec<String>> {
+/// Toolchain probes for well-known programs when `[reuse] toolchain` is not set. A
+/// rustup `+toolchain` argument is passed to the probes too.
+fn default_toolchain(argv: &[String]) -> Vec<Vec<String>> {
+    let program = &argv[0];
     let base = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program);
-    let v = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let plus: Vec<String> = argv.get(1).filter(|a| a.starts_with('+')).cloned().into_iter().collect();
+    let v = |tool: &str, args: &[&str]| {
+        let mut out = vec![tool.to_string()];
+        out.extend(plus.iter().cloned());
+        out.extend(args.iter().map(|a| a.to_string()));
+        out
+    };
+    let p = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     match base {
-        "cargo" | "rustc" | "cargo-nextest" => vec![v(&["rustc", "-Vv"]), v(&["cargo", "-V"])],
-        "bun" | "bunx" => vec![v(&["bun", "--version"])],
-        "node" | "npm" | "npx" | "pnpm" | "yarn" => vec![v(&["node", "--version"])],
-        "swift" | "xcodebuild" | "xcrun" => vec![v(&["xcodebuild", "-version"]), v(&["swift", "--version"])],
-        "go" => vec![v(&["go", "version"])],
-        "python" | "python3" | "uv" | "pytest" => vec![v(&["python3", "--version"])],
+        "cargo" | "rustc" | "cargo-nextest" => vec![v("rustc", &["-Vv"]), v("cargo", &["-V"])],
+        "bun" | "bunx" => vec![p(&["bun", "--version"])],
+        "node" | "npm" | "npx" | "pnpm" | "yarn" => vec![p(&["node", "--version"])],
+        "swift" | "xcodebuild" | "xcrun" => vec![p(&["xcodebuild", "-version"]), p(&["swift", "--version"])],
+        "go" => vec![p(&["go", "version"])],
+        "python" | "python3" | "uv" | "pytest" => vec![p(&["python3", "--version"])],
         _ => Vec::new(),
     }
 }
@@ -297,7 +402,28 @@ fn default_env(program: &str) -> Vec<String> {
     names.iter().map(|n| n.to_string()).collect()
 }
 
-/// What a probe answers: its first line and the digest of all of its output.
+/// Reads a stream to its end in a thread, hashing all of it and keeping only its start.
+fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<(String, Vec<u8>)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut hash = crate::util::StreamHash::new(true);
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            let room = PROBE_KEEP.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..n.min(room)]);
+        }
+        let _ = tx.send((hash.finish(), kept));
+    });
+    rx
+}
+
+/// What a probe answers: the first line of its output and the digest of all of it,
+/// standard output and standard error both.
 fn run_probe(root: &Path, argv: &[String]) -> Result<String, String> {
     let label = crate::util::shell_line(argv);
     let mut child = Command::new(&argv[0])
@@ -308,18 +434,8 @@ fn run_probe(root: &Path, argv: &[String]) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("probe `{label}` cannot start: {e}"))?;
-    let mut out = child.stdout.take().ok_or("no probe output")?;
-    let mut err = child.stderr.take().ok_or("no probe output")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = out.read_to_end(&mut bytes);
-        bytes
-    });
-    let errors = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = err.read_to_end(&mut bytes);
-        bytes
-    });
+    let out = drain(child.stdout.take().ok_or("no probe output")?);
+    let err = drain(child.stderr.take().ok_or("no probe output")?);
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -332,15 +448,21 @@ fn run_probe(root: &Path, argv: &[String]) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = reader.join().unwrap_or_default();
-    let stderr = errors.join().unwrap_or_default();
     if !status.success() {
         return Err(format!("probe `{label}` failed ({status})"));
     }
-    let bytes = if stdout.iter().all(u8::is_ascii_whitespace) { stderr } else { stdout };
-    let text = String::from_utf8_lossy(&bytes);
+    // A program it started may keep the pipes open; do not wait for that past a moment.
+    let read = |rx: mpsc::Receiver<(String, Vec<u8>)>| {
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| format!("probe `{label}` left its output open after it ended"))
+    };
+    let (out_digest, out_kept) = read(out)?;
+    let (err_digest, err_kept) = read(err)?;
+    let kept = if out_kept.iter().all(u8::is_ascii_whitespace) { err_kept } else { out_kept };
+    let text = String::from_utf8_lossy(&kept);
     let first: String = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(100).collect();
-    Ok(format!("{first} sha256:{}", &crate::util::sha256_hex(&bytes)[..16]))
+    let digest = crate::util::sha256_hex(format!("{out_digest}{err_digest}").as_bytes());
+    Ok(format!("{} sha256:{}", crate::util::redact(&first), &digest[..16]))
 }
 
 /// The digest of the program the command starts, after links.
@@ -348,17 +470,13 @@ fn program_digest(root: &Path, program: &str) -> Result<String, String> {
     let path = std::env::var("PATH").unwrap_or_default();
     let found = crate::steps::resolve_program(program, root, &path)?;
     let real = found.canonicalize().map_err(|e| format!("{}: {e}", found.display()))?;
-    let mut file = std::fs::File::open(&real).map_err(|e| format!("{}: {e}", real.display()))?;
     let mut hash = crate::util::StreamHash::new(true);
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
+    file_bytes(&real, &mut hash)?;
     Ok(format!("sha256:{}", &hash.finish()[..16]))
+}
+
+fn command_id(argv: &[String]) -> String {
+    crate::util::sha256_hex(serde_json::to_string(argv).unwrap_or_default().as_bytes())
 }
 
 // ---------------------------------------------------------------- the store
@@ -399,9 +517,14 @@ impl Store {
         let name: String =
             product.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         let name = format!("{name}-{}", &crate::util::sha256_hex(product.as_bytes())[..8]);
-        let dir = base.join(name);
-        crate::steps::ensure_private_dir(&dir)?;
-        Ok(Store { dir })
+        let store = Store { dir: base.join(name) };
+        store.check()?;
+        Ok(store)
+    }
+
+    /// The store is still a private directory of yours, not a link; checked before each write.
+    fn check(&self) -> Result<(), String> {
+        crate::steps::ensure_private_dir(&self.dir)
     }
 
     pub fn path(&self, key: &str) -> PathBuf {
@@ -426,7 +549,7 @@ impl Store {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(key) = name.strip_suffix(".json").filter(|k| k.starts_with(prefix)) {
+            if let Some(key) = name.strip_suffix(".json").filter(|k| k.len() == 64 && k.starts_with(prefix)) {
                 found.push(key.to_string());
             }
         }
@@ -437,21 +560,31 @@ impl Store {
         }
     }
 
-    pub fn save(&self, outcome: &Outcome) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(outcome).map_err(|e| e.to_string())?;
-        crate::steps::write_private(&self.path(&outcome.key), &format!("{text}\n"))?;
-        let last = self.dir.join(format!("last-{}", argv_id(&outcome.parts.argv)));
-        crate::steps::write_private(&last, &format!("{}\n", outcome.key))
+    fn save(&self, outcome: &Outcome) -> Result<(), String> {
+        self.check()?;
+        let text = serde_json::to_string_pretty(outcome).map_err(|e| e.to_string())? + "\n";
+        // This run's own copy keeps its provenance after a later run of the key.
+        crate::steps::write_private(&self.dir.join(format!("{}-{}.run", outcome.key, outcome.run)), &text)?;
+        crate::steps::write_private(&self.path(&outcome.key), &text)?;
+        let last = self.dir.join(format!("last-{}", &outcome.parts.command[..16]));
+        crate::steps::write_private(&last, &format!("{}\n", outcome.key))?;
+        if let (true, Some(line)) = (outcome.clean, &outcome.line) {
+            let id =
+                release_key(&outcome.parts.product, &outcome.parts.dir, line, &outcome.commit, &outcome.parts.command);
+            crate::steps::write_private(&self.dir.join(format!("release-{id}")), &format!("{}\n", outcome.key))?;
+        }
+        Ok(())
     }
 
     /// The latest result of the same command, whatever its key, to say what changed.
-    pub fn last_of(&self, argv: &[String]) -> Option<Outcome> {
-        let text = read_private(&self.dir.join(format!("last-{}", argv_id(argv)))).ok()??;
+    pub fn last_of(&self, command: &str) -> Option<Outcome> {
+        let text = read_private(&self.dir.join(format!("last-{}", &command[..16]))).ok()??;
         self.get(text.trim())
     }
 
     fn log(&self, key: &str, request: &Request) -> Result<(), String> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        self.check()?;
         let line = serde_json::to_string(request).map_err(|e| e.to_string())? + "\n";
         let path = self.dir.join(format!("{key}.requests"));
         let mut f = std::fs::OpenOptions::new()
@@ -461,6 +594,10 @@ impl Store {
             .custom_flags(crate::steps::NOFOLLOW)
             .open(&path)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let m = f.metadata().map_err(|e| e.to_string())?;
+        if !m.is_file() || m.uid() != crate::config::current_uid()? || m.permissions().mode() & 0o077 != 0 {
+            return Err(format!("{} must be a private file of yours", path.display()));
+        }
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())
     }
 
@@ -473,70 +610,71 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Holds `key` on this machine so an equivalent request waits instead of running
-    /// beside it. A holder that died leaves a lock that the next request takes over.
-    pub fn hold(&self, key: &str, interrupted: &dyn Fn() -> bool) -> Result<Option<Held>, String> {
+    fn lock_file(&self, key: &str) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt;
+        self.check()?;
         let path = self.dir.join(format!("{key}.lock"));
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(crate::steps::NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))
+    }
+
+    /// Holds `key` on this machine so an equivalent request waits instead of running
+    /// beside it. The lock is the kernel's: it ends when its holder ends, however it ends.
+    pub fn hold(&self, key: &str, interrupted: &dyn Fn() -> bool) -> Result<Option<Held>, String> {
+        let file = self.lock_file(key)?;
         let mut said = false;
         loop {
             if interrupted() {
                 return Ok(None);
             }
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(crate::steps::NOFOLLOW)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{} {}", std::process::id(), crate::util::now_utc());
-                    return Ok(Some(Held(path)));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let text = read_private(&path).ok().flatten().unwrap_or_default();
-                    let pid = text.split(' ').next().and_then(|p| p.parse::<i32>().ok()).unwrap_or(0);
-                    if pid <= 0 || !alive(pid) {
-                        // The holder is gone; only its own lock is removed.
-                        if read_private(&path).ok().flatten().unwrap_or_default() == text {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                        continue;
-                    }
-                    if !said {
-                        let since = text.split(' ').nth(1).unwrap_or("").trim();
-                        crate::warn!(
-                            "edition: the same check is already running on this machine (process {pid}, since {since}); waiting for its result instead of running it twice (--fresh runs it now)"
-                        );
-                        said = true;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                Err(e) => return Err(format!("cannot hold {}: {e}", path.display())),
+            if flock(&file, LOCK_EX | LOCK_NB) {
+                return Ok(Some(Held(file)));
             }
+            if !said {
+                crate::warn!(
+                    "edition: the same check is already running on this machine; waiting for its result instead of running it twice"
+                );
+                said = true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Whether a run of `key` is in progress on this machine.
+    fn busy(&self, key: &str) -> bool {
+        match self.lock_file(key) {
+            Ok(file) => !flock(&file, LOCK_SH | LOCK_NB),
+            Err(_) => true,
         }
     }
 }
 
-/// A held key; dropping it lets the next equivalent request look again.
-pub struct Held(PathBuf);
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+const LOCK_SH: i32 = 1;
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
 
-fn argv_id(argv: &[String]) -> String {
-    crate::util::sha256_hex(serde_json::to_string(argv).unwrap_or_default().as_bytes())[..16].to_string()
-}
-
-fn alive(pid: i32) -> bool {
+fn flock(file: &std::fs::File, op: i32) -> bool {
     extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+        #[link_name = "flock"]
+        fn sys_flock(fd: i32, operation: i32) -> i32;
     }
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { kill(pid, 0) == 0 }
+    // SAFETY: the descriptor belongs to `file`, which outlives the call.
+    unsafe { sys_flock(file.as_raw_fd(), op) == 0 }
+}
+
+/// A held key; dropping it (or the process ending) lets the next request look again.
+pub struct Held(#[allow(dead_code)] std::fs::File);
+
+fn release_key(product: &str, dir: &str, line: &str, commit: &str, command: &str) -> String {
+    let fields = [FORMAT.to_string(), product.into(), dir.into(), line.into(), commit.into(), command.into()];
+    crate::util::sha256_hex(serde_json::to_string(&fields).unwrap_or_default().as_bytes())[..32].to_string()
 }
 
 /// A file's text when it is a regular file you own that no one else can read or write;
@@ -563,7 +701,7 @@ fn read_private(path: &Path) -> Result<Option<String>, String> {
 pub enum Decision {
     /// Answer with this passing result; the command does not run.
     Reuse(Box<Outcome>),
-    /// Run, holding the key (when reuse applies) so equivalent requests wait.
+    /// Run, holding the key (when there is one) so equivalent requests wait.
     Run { held: Option<Held> },
     /// Interrupted while waiting.
     Interrupted,
@@ -572,15 +710,23 @@ pub enum Decision {
 /// A request on this machine: the key, the store and what was decided.
 pub struct Plan {
     pub parts: Option<Parts>,
+    pub argv: Vec<String>,
     pub clean: bool,
     pub store: Option<Store>,
     pub ask: Ask,
+    context: BTreeMap<String, String>,
 }
 
 impl Plan {
     /// Works out the key. A key that cannot be made (a probe fails, a declared input is
     /// missing) means the request runs and leaves no reusable result; it says why.
-    pub fn new(l: &Loaded, git: &Git, argv: &[String], ask: Ask) -> Result<Plan, String> {
+    pub fn new(
+        l: &Loaded,
+        git: &Git,
+        argv: &[String],
+        context: BTreeMap<String, String>,
+        ask: Ask,
+    ) -> Result<Plan, String> {
         ask.validate()?;
         let store = match Store::open(&l.cfg.product) {
             Ok(s) => Some(s),
@@ -589,14 +735,14 @@ impl Plan {
                 None
             }
         };
-        let (parts, clean) = match key(l, git, argv, Source::Worktree) {
-            Ok((p, c)) => (Some(p), c),
+        let parts = match key(l, git, argv, &context) {
+            Ok(p) => Some(p),
             Err(e) => {
                 crate::warn!("edition: no result key, so nothing is reused or kept: {e}");
-                (None, false)
+                None
             }
         };
-        Ok(Plan { parts, clean, store, ask })
+        Ok(Plan { parts, argv: argv.to_vec(), clean: clean(git), store, ask, context })
     }
 
     pub fn key(&self) -> Option<String> {
@@ -604,16 +750,23 @@ impl Plan {
     }
 
     pub fn decide(&self, reuse_off: bool, interrupted: &dyn Fn() -> bool) -> Result<Decision, String> {
-        let (Some(store), Some(key)) = (&self.store, self.key()) else { return Ok(Decision::Run { held: None }) };
-        if reuse_off || self.ask.fresh {
-            return Ok(Decision::Run { held: None });
-        }
+        let (Some(store), Some(parts)) = (&self.store, &self.parts) else { return Ok(Decision::Run { held: None }) };
+        let key = parts.digest();
+        // Every run holds its key, a fresh one too, so nothing reuses the older result
+        // while a repeat of it is under way.
         let Some(held) = store.hold(&key, interrupted)? else { return Ok(Decision::Interrupted) };
+        if reuse_off || self.ask.fresh {
+            return Ok(Decision::Run { held: Some(held) });
+        }
         if let Some(found) = store.get(&key).filter(|o| self.ask.accepts(o)) {
             return Ok(Decision::Reuse(Box::new(found)));
         }
-        if let (Some(parts), Some(last)) = (&self.parts, store.last_of(&parts_argv(&self.parts))) {
-            if last.key != key {
+        match (store.get(&key), store.last_of(&parts.command)) {
+            (Some(same), _) => {
+                let why = if same.passed() { format!("it was {}'s", same.by) } else { "it did not pass".into() };
+                crate::warn!("edition: running; the result for this exact key is not reusable: {why}");
+            }
+            (None, Some(last)) => {
                 let changed = parts.differences(&last.parts);
                 if !changed.is_empty() {
                     crate::warn!(
@@ -623,10 +776,8 @@ impl Plan {
                         changed.join("; ")
                     );
                 }
-            } else if !self.ask.accepts(&last) {
-                let why = if last.passed() { format!("it was {}'s", last.by) } else { "it did not pass".into() };
-                crate::warn!("edition: running; the result for this exact key is not reusable: {why}");
             }
+            (None, None) => {}
         }
         Ok(Decision::Run { held: Some(held) })
     }
@@ -643,7 +794,7 @@ impl Plan {
                     decision: "reused".into(),
                     commit: commit.to_string(),
                     exit: reused.exit,
-                    reused: Some(reused.started.clone()),
+                    run: reused.run.clone(),
                 },
             )?;
         }
@@ -658,10 +809,12 @@ impl Plan {
         Ok(())
     }
 
-    /// Records a run's outcome under its key.
+    /// Records a run's outcome under its key, if the source is still what the key says.
     #[allow(clippy::too_many_arguments)]
     pub fn ran(
         &self,
+        l: &Loaded,
+        git: &Git,
         commit: &str,
         line: Option<String>,
         started: String,
@@ -671,10 +824,15 @@ impl Plan {
     ) -> Result<Option<Outcome>, String> {
         let (Some(store), Some(parts)) = (&self.store, &self.parts) else { return Ok(None) };
         let key = parts.digest();
+        let run = crate::util::random_hex(8)?;
+        let after = crate::results::key(l, git, &self.argv, &self.context);
+        let same = after.as_ref().is_ok_and(|p| *p == *parts) && clean(git) == self.clean;
         let outcome = Outcome {
             format: FORMAT,
             key: key.clone(),
+            run: run.clone(),
             parts: parts.clone(),
+            argv: self.argv.iter().map(|a| crate::util::redact(a)).collect(),
             exit,
             stopped,
             seconds,
@@ -686,26 +844,31 @@ impl Plan {
             line,
             request: self.ask.request.clone(),
         };
-        store.save(&outcome)?;
+        let decision = if same { "ran" } else { "ran, not kept: the source changed during the run" };
         store.log(
             &key,
             &Request {
                 at: started,
                 by: self.ask.by.clone(),
                 request: self.ask.request.clone(),
-                decision: "ran".into(),
+                decision: decision.into(),
                 commit: commit.to_string(),
                 exit: outcome.exit,
-                reused: None,
+                run,
             },
         )?;
+        if !same {
+            let what = match &after {
+                Ok(p) => p.differences(parts).join("; "),
+                Err(e) => e.clone(),
+            };
+            crate::warn!("edition: the result is not kept: the source changed while it ran ({what})");
+            return Ok(None);
+        }
+        store.save(&outcome)?;
         crate::warn!("edition: result {} recorded (edition reuse show {})", &key[..SHOWN], &key[..SHOWN]);
         Ok(Some(outcome))
     }
-}
-
-fn parts_argv(parts: &Option<Parts>) -> Vec<String> {
-    parts.as_ref().map(|p| p.argv.clone()).unwrap_or_default()
 }
 
 /// This machine's name.
@@ -722,17 +885,22 @@ pub fn machine() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// The passing result of `argv` for `commit`'s own tree on this machine, for a release.
-pub fn passing_for_commit(l: &Loaded, git: &Git, argv: &[String], commit: &str) -> Result<Outcome, String> {
-    let (parts, _) = key(l, git, argv, Source::Commit(commit))?;
+/// The passing `edition check` of `argv` on `commit` as the tip of `line`, from a clean
+/// checkout on this machine, for a release. It only reads records: no probe or program
+/// of the repository runs.
+pub fn passing_for_commit(l: &Loaded, git: &Git, argv: &[String], line: &str, commit: &str) -> Result<Outcome, String> {
+    let (_, dir) = repo_dir(l, git)?;
     let store = Store::open(&l.cfg.product)?;
-    let key = parts.digest();
+    let id = release_key(&l.cfg.product, &dir, line, commit, &command_id(argv));
+    let Some(key) = read_private(&store.dir.join(format!("release-{id}")))?.map(|t| t.trim().to_string()) else {
+        return Err("there is no clean `edition check` of it on this machine".into());
+    };
+    if store.busy(&key) {
+        return Err("a run of it is in progress; wait for its result".into());
+    }
     match store.get(&key) {
-        Some(o) if o.passed() => Ok(o),
-        Some(_) => Err("its last result failed".into()),
-        None => match store.last_of(argv) {
-            Some(last) => Err(format!("the last result does not apply: {}", parts.differences(&last.parts).join("; "))),
-            None => Err("there is no result for it on this machine".into()),
-        },
+        Some(o) if o.passed() && o.clean && o.commit == commit => Ok(o),
+        Some(o) if o.commit == commit => Err("its last result failed".into()),
+        _ => Err("its last result is unreadable".into()),
     }
 }

@@ -113,15 +113,19 @@ a passing result for the tag commit's own tree at the current release-line tip.
 ### Reusing verified results
 
 `edition check`, `edition run` and `edition reuse -- COMMAND` (any checkout, drafts
-included) key every result by the source tree the command sees (tracked, draft and
-untracked files git does not ignore, plus `[reuse] inputs`), the toolchain, the platform,
-the declared environment and the command. An equivalent request is answered by the
-passing result instead of a second run, and says so; one already running on the machine
-is waited for, not run beside. Failures are never reused, `--fresh` always runs, and
-`--independent-of WHO` never takes WHO's result (and refuses WHO). Results are kept per
-machine and user, shared by every checkout; `edition reuse key -- COMMAND` prints a key
-and its parts, `edition reuse show KEY` a result and every request it answered. The
-rules are the scenario tests in `tests/reuse.rs`.
+included) key every result by the bytes of every file the command can see (tracked files
+as they are on disk, drafts, untracked files git does not ignore, link targets,
+submodules and `[reuse] inputs`), the directory, the toolchain, the platform, the
+declared environment, the command and the line and commit Edition gives it. An
+equivalent request is answered by the passing result instead of a second run, and says
+so; one already running on the machine is waited for (a kernel lock), not run beside. A
+result is kept only if the source is unchanged when the run ends. Failures are never
+reused, `--fresh` always runs, and `--independent-of WHO` never takes WHO's or an unnamed
+producer's result (and refuses WHO). A tag needs a clean `edition check` pass of its
+commit at the line tip and reads only records. Results are kept per machine and user,
+shared by every checkout; `edition reuse key -- COMMAND` prints a key and its parts,
+`edition reuse show KEY` a result and every request it answered. The rules are the
+scenario tests in `tests/reuse.rs`.
 
 ```toml
 [reuse]

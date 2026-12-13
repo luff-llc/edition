@@ -438,10 +438,13 @@ compile_error!("Edition knows O_NOFOLLOW and O_DIRECTORY for macOS and Linux x86
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     if std::fs::symlink_metadata(dir).is_err() {
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        // Another process may create it between the check and here; that is fine.
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("cannot create {}: {e}", dir.display()))
+            }
+            _ => {}
+        }
     }
     let handle = std::fs::OpenOptions::new()
         .read(true)

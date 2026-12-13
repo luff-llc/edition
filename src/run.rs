@@ -100,7 +100,12 @@ fn supervise(
     command: &[String],
     ask: Ask,
 ) -> Result<i32, String> {
-    let plan = Plan::new(config, &git, command, ask)?;
+    let mut context = std::collections::BTreeMap::new();
+    if let Some(w) = &watch {
+        context.insert("EDITION_RUN_LINE".to_string(), format!("{}:{}", config.cfg.product, w.line));
+        context.insert("EDITION_RUN_COMMIT".to_string(), head.to_string());
+    }
+    let plan = Plan::new(config, &git, command, context.clone(), ask)?;
     catch_interruptions()?;
     let decision = plan.decide(config.cfg.reuse.off, &|| interruption_exit().is_some())?;
     let _held = match decision {
@@ -114,12 +119,23 @@ fn supervise(
     if let Some(code) = interruption_exit() {
         return Ok(code);
     }
+    // The line may have moved while an equivalent run was waited for.
+    if let Some(w) = &watch {
+        if let Ok(Some(tip)) = crate::gitcfg::audit(&git)
+            .and_then(|_| git.ls_remote(&w.url))
+            .map(|(heads, _)| heads.into_iter().find_map(|(name, sha)| (name == w.line).then_some(sha)))
+        {
+            if tip != head {
+                return Err(format!("{} moved to {} while this waited; run again on it", w.line, &tip[..8]));
+            }
+        }
+    }
     let started = crate::util::now_utc();
     let start = Instant::now();
     let mut child = Command::new(&command[0]);
-    child.args(&command[1..]).current_dir(&config.root).process_group(0);
-    if let Some(w) = &watch {
-        child.env("EDITION_RUN_LINE", format!("{}:{}", config.cfg.product, w.line)).env("EDITION_RUN_COMMIT", head);
+    child.args(&command[1..]).current_dir(&config.root).stdin(std::process::Stdio::null()).process_group(0);
+    for (name, value) in &context {
+        child.env(name, value);
     }
     if let Some(key) = plan.key() {
         child.env("EDITION_RESULT_KEY", key);
@@ -181,6 +197,8 @@ fn supervise(
     };
     let interrupted = interruption_exit();
     let saved = plan.ran(
+        config,
+        &git,
         head,
         watch.map(|w| w.line),
         started,
@@ -188,7 +206,8 @@ fn supervise(
         interrupted.or(exit),
         stopped.filter(|_| interrupted.is_none()),
     );
-    if let Some(code) = interrupted {
+    // A signal during the save still ends the run as interrupted.
+    if let Some(code) = interrupted.or_else(interruption_exit) {
         if let Err(error) = saved {
             crate::warn!("edition: could not save the interrupted run: {error}");
         }

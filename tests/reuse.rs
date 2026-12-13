@@ -9,8 +9,9 @@ use std::path::Path;
 fn counted(root: &Path, extra: &str) -> String {
     let count = root.join("count");
     format!(
-        "{BASE_CONFIG}\n[release]\ncheck = [\"sh\", \"-c\", \"echo ran >> {}; exit $(cat {} 2>/dev/null || echo 0)\"]\n{extra}",
+        "{BASE_CONFIG}\n[release]\ncheck = [\"sh\", \"-c\", \"echo ran >> {}; sleep $(cat {} 2>/dev/null || echo 0); exit $(cat {} 2>/dev/null || echo 0)\"]\n{extra}",
         count.display(),
+        root.join("pause").display(),
         root.join("fail").display()
     )
 }
@@ -73,7 +74,7 @@ fn draft_changes_untracked_files_and_declared_inputs_are_part_of_the_source() {
 
     write(&work, "Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.6.0-dev\"\n# draft\n");
     let draft = edition(&work, &argv);
-    assert!(draft.stderr.contains("source tree"), "{}", draft.stderr);
+    assert!(draft.stderr.contains("source files"), "{}", draft.stderr);
     assert_eq!(runs(&root), 2, "a draft change is a different source");
 
     write(&work, "notes.md", "untracked\n");
@@ -197,39 +198,38 @@ fn equivalent_requests_at_once_run_once_and_every_request_is_kept() {
 }
 
 #[test]
-fn a_release_tag_needs_a_passing_result_for_the_tag_commits_own_tree() {
-    let (root, work) = configured("reuse-release", "");
+fn a_release_tag_needs_a_clean_passing_check_of_the_commit_and_runs_nothing_to_decide() {
+    let (root, work) = configured(
+        "reuse-release",
+        "\n[reuse]\ntoolchain = [[\"sh\", \"-c\", \"echo probed >> ../probed; echo tool 1\"]]\n",
+    );
+    let probed = || std::fs::read_to_string(root.join("probed")).map(|t| t.lines().count()).unwrap_or(0);
     line_with_version(&work, "0.6", "0.6.0");
     git(&work, &["checkout", "-q", "release/0.6"]);
-    // A pass on a draft of the line is not evidence for the commit.
-    write(&work, "notes.md", "draft\n");
-    assert_eq!(
-        edition(
-            &work,
-            &[
-                "reuse",
-                "--",
-                "sh",
-                "-c",
-                &format!(
-                    "echo ran >> {}; exit $(cat {} 2>/dev/null || echo 0)",
-                    root.join("count").display(),
-                    root.join("fail").display()
-                )
-            ]
-        )
-        .code,
-        0
+    // A pass of the same command outside `edition check` is not evidence for the tag.
+    let check = format!(
+        "echo ran >> {}; sleep $(cat {} 2>/dev/null || echo 0); exit $(cat {} 2>/dev/null || echo 0)",
+        root.join("count").display(),
+        root.join("pause").display(),
+        root.join("fail").display()
     );
-    std::fs::remove_file(work.join("notes.md")).expect("rm");
+    assert_eq!(edition(&work, &["reuse", "--", "sh", "-c", &check]).code, 0);
+    let before = probed();
     let refused = edition(&work, &["tag", "0.6.0"]);
     assert_eq!(refused.code, 1, "{}", refused.all());
-    assert!(refused.stderr.contains("the last result does not apply: source tree"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("there is no clean `edition check` of it"), "{}", refused.stderr);
+    assert_eq!(probed(), before, "deciding a tag runs no probe");
+
+    // A check from a checkout with an untracked file is not clean evidence either.
+    write(&work, "notes.md", "draft\n");
+    assert_eq!(edition(&work, &["check"]).code, 0);
+    assert!(edition(&work, &["tag", "0.6.0"]).stderr.contains("there is no clean"));
+    std::fs::remove_file(work.join("notes.md")).expect("rm");
 
     std::fs::write(root.join("fail"), "1").expect("fail");
     assert_eq!(edition(&work, &["check"]).code, 1);
     let failed = edition(&work, &["tag", "0.6.0"]);
-    assert!(failed.stderr.contains("its last result failed"), "{}", failed.stderr);
+    assert!(failed.stderr.contains("no passing `edition check`"), "{}", failed.stderr);
 
     std::fs::remove_file(root.join("fail")).expect("pass");
     assert_eq!(edition(&work, &["check"]).code, 0);
@@ -240,6 +240,66 @@ fn a_release_tag_needs_a_passing_result_for_the_tag_commits_own_tree() {
         "{}",
         plan.stdout
     );
+
+    // While a fresh repeat runs, the earlier pass answers neither a check nor a tag.
+    use std::process::{Command, Stdio};
+    std::fs::write(root.join("pause"), "2").expect("pause");
+    let fresh = Command::new(env!("CARGO_BIN_EXE_edition"))
+        .args(["check", "--fresh"])
+        .current_dir(&work)
+        .env("EDITION_ACTOR", "test-agent")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("XDG_STATE_HOME", root.join("state"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let during = edition(&work, &["tag", "0.6.0"]);
+    assert!(during.stderr.contains("a run of it is in progress"), "{}", during.all());
+    assert!(fresh.wait_with_output().expect("fresh").status.success());
+    std::fs::remove_file(root.join("pause")).expect("rm");
+}
+
+#[test]
+fn hidden_changes_changes_during_a_run_and_a_different_runner_are_never_the_same_check() {
+    let (root, work) = configured("reuse-hidden", "");
+    let count = root.join("count");
+    let argv = ["reuse", "--", "sh", "-c", &format!("echo ran >> {}", count.display())];
+    assert_eq!(edition(&work, &argv).code, 0);
+    // A change git is told to ignore is still a change to the bytes the command reads.
+    git(&work, &["update-index", "--assume-unchanged", "Cargo.toml"]);
+    write(&work, "Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.6.0-dev\"\n# hidden\n");
+    assert!(edition(&work, &argv).stderr.contains("source files"));
+    assert_eq!(runs(&root), 2);
+    git(&work, &["update-index", "--no-assume-unchanged", "Cargo.toml"]);
+    git(&work, &["checkout", "--", "Cargo.toml"]);
+
+    // A command that changes the source leaves no result to reuse.
+    let changing = ["reuse", "--", "sh", "-c", &format!("echo ran >> {}; date +%N >> notes.txt", count.display())];
+    let first = edition(&work, &changing);
+    assert!(first.stderr.contains("not kept: the source changed while it ran"), "{}", first.stderr);
+    std::fs::remove_file(work.join("notes.txt")).expect("rm");
+    assert!(!edition(&work, &changing).stderr.contains("reused"));
+    std::fs::remove_file(work.join("notes.txt")).expect("rm");
+    assert_eq!(runs(&root), 4);
+
+    // `edition run` tells the command its line and commit; a plain pass does not answer it.
+    let run = ["run", "--", "sh", "-c", &format!("echo ran >> {}", count.display())];
+    let on_line = edition(&work, &run);
+    assert!(on_line.stderr.contains("line or commit"), "{}", on_line.stderr);
+    assert_eq!(runs(&root), 5);
+    assert!(edition(&work, &run).stderr.contains("reused"));
+    assert_eq!(runs(&root), 5);
+
+    // An unnamed producer or caller never counts as independent.
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let home = home.to_string_lossy().to_string();
+    let unnamed =
+        edition_env(&work, &["check", "--independent-of", "builder"], &[("EDITION_ACTOR", ""), ("HOME", &home)]);
+    assert_eq!(unnamed.code, 1);
+    assert!(unnamed.stderr.contains("an independent check needs your name"), "{}", unnamed.stderr);
 }
 
 #[test]
@@ -250,8 +310,14 @@ fn the_key_is_printed_with_what_it_is_made_of() {
     let v: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
     assert_eq!(v["key"].as_str().map(str::len), Some(64));
     assert_eq!(v["clean"], true);
-    assert_eq!(v["parts"]["tree"], git(&work, &["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(v["parts"]["files"].as_str().map(str::len), Some(64));
+    assert_eq!(v["parts"]["context"], serde_json::json!({}));
     assert!(v["parts"]["toolchain"]["rustc -Vv"].as_str().is_some_and(|s| s.starts_with("rustc ")), "{v}");
     assert_eq!(v["parts"]["env"]["RUSTFLAGS"].as_str().map(|s| s == "unset" || s.starts_with("sha256:")), Some(true));
-    assert_eq!(v["parts"]["argv"], serde_json::json!(["cargo", "test"]));
+    let plus = edition(&work, &["reuse", "key", "--", "cargo", "+stable", "test"]);
+    assert!(
+        plus.stdout.contains("\"rustc +stable -Vv\"") || plus.stderr.contains("rustc +stable -Vv"),
+        "{}",
+        plus.all()
+    );
 }
