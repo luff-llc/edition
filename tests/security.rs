@@ -409,7 +409,29 @@ fn values_from_the_environment_are_printed_by_name_and_never_recorded() {
         "run = [\"scripts/record.sh\", \"staging-deploys.txt\", \"{commit}\"]\nprobe",
         "run = [\"scripts/record.sh\", \"{var.out}\", \"{commit}\"]\nenv = { DEPLOY_TOKEN = \"{var.out}\" }\nprobe",
     );
-    let (_root, work) = project("secrets", &cfg, "0.6.0-dev");
+    let (root, work) = project("secrets", &cfg, "0.6.0-dev");
+
+    // This machine's vars file supplies a value the same way, printed by name only, and
+    // is refused when others could change it.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join("config/edition");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("vars.toml");
+        std::fs::write(&file, "out = \"machine-SECRET-91c2.txt\"\n").expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let dry = edition(&work, &["deploy", "staging-home", "main"]);
+        assert_eq!(dry.code, 0, "{}", dry.all());
+        assert!(!dry.all().contains("SECRET-91c2") && dry.stdout.contains("<var.out>"), "{}", dry.all());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o620)).expect("chmod");
+        let open = edition(&work, &["deploy", "staging-home", "main"]);
+        assert_eq!(open.code, 2, "{}", open.all());
+        assert!(open.stderr.contains("not writable by group or others"), "{}", open.stderr);
+        std::fs::remove_file(&file).expect("rm");
+        let unset = edition(&work, &["deploy", "staging-home", "main"]);
+        assert!(unset.all().contains("vars.toml"), "{}", unset.all());
+    }
+
     let secret = "staging-deploys-SECRET-7f3a.txt";
     let env = [("EDITION_VAR_OUT", secret)];
     let dry = edition_env(&work, &["deploy", "staging-home", "main"], &env);
@@ -1476,6 +1498,10 @@ fn local_toml_must_be_ignored_and_untracked() {
     let p = dir.join("local.toml");
     std::fs::write(&p, "[run]\npath_append = [\"/usr/bin\"]\n").expect("write");
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    // Without .edition/.gitignore, Edition writes one that ignores the directory.
+    assert_eq!(edition(&work, &["status"]).code, 0);
+    assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).expect("ignore"), "*\n");
+    std::fs::write(dir.join(".gitignore"), "!local.toml\n").expect("unignore");
     let not_ignored = edition(&work, &["status"]);
     assert_eq!(not_ignored.code, 2, "{}", not_ignored.all());
     assert!(not_ignored.stderr.contains("not ignored by git"), "{}", not_ignored.stderr);

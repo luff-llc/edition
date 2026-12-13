@@ -52,6 +52,7 @@ ENVIRONMENT
   EDITION_ACTOR         recorded actor
   EDITION_EVENTS        append JSON-lines events here (`-` for standard error)
   EDITION_VAR_<NAME>    machine-specific values for {var.name}; printed by name, never recorded
+                        (else ~/.config/edition/vars.toml: name = \"value\", for every repository)
 
 Tiers: dev (any ref, local, unrecorded), staging (tip of main only), prod (final release
 tag on a release line, on the remote, every pin on a release tag).";

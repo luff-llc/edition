@@ -337,6 +337,34 @@ pub struct LocalRun {
 
 pub const LOCAL_FILE: &str = ".edition/local.toml";
 
+/// This machine's `{var.NAME}` values for every repository: `$XDG_CONFIG_HOME/edition/vars.toml`
+/// (default `~/.config/edition/vars.toml`), a flat table of strings such as
+/// `wrangler = "/opt/homebrew/bin/wrangler"`. Like `EDITION_VAR_NAME`, its values are
+/// printed by name and never recorded; only names `edition.toml` declares in `[vars]` are
+/// read. The file must be owned by the user, not be a link, and not be writable by group
+/// or others.
+pub fn machine_vars_path() -> Option<PathBuf> {
+    let base =
+        std::env::var("XDG_CONFIG_HOME").ok().filter(|d| d.starts_with('/')).map(PathBuf::from).or_else(|| {
+            std::env::var("HOME").ok().filter(|h| h.starts_with('/')).map(|h| Path::new(&h).join(".config"))
+        })?;
+    Some(base.join("edition").join("vars.toml"))
+}
+
+pub fn machine_vars() -> Result<BTreeMap<String, String>, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(path) = machine_vars_path() else { return Ok(BTreeMap::new()) };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(BTreeMap::new()) };
+    if meta.file_type().is_symlink() || meta.uid() != current_uid()? || meta.permissions().mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} must be owned by you, not a link, and not writable by group or others",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    toml::from_str(&text).map_err(|e| format!("{}: {e} (a flat table of name = \"value\")", path.display()))
+}
+
 /// Reads `.edition/local.toml`, if present. The file and its directory must be owned by
 /// the current user, not be links, and not be writable by group or others.
 pub fn load_local(root: &Path) -> Result<Option<LocalCfg>, String> {
@@ -366,9 +394,13 @@ pub fn load_local(root: &Path) -> Result<Option<LocalCfg>, String> {
                 "{LOCAL_FILE} is tracked by git; it is per-machine and must never be committed (git rm --cached it)"
             ));
         }
+        let ignore = root.join(".edition/.gitignore");
+        if !git.ok(&["check-ignore", "-q", "--", LOCAL_FILE]) && std::fs::symlink_metadata(&ignore).is_err() {
+            std::fs::write(&ignore, "*\n").map_err(|e| format!("cannot create {}: {e}", ignore.display()))?;
+        }
         if !git.ok(&["check-ignore", "-q", "--", LOCAL_FILE]) {
             return Err(format!(
-                "{LOCAL_FILE} is not ignored by git; add `.edition/` to .gitignore (or let Edition create .edition/.gitignore)"
+                "{LOCAL_FILE} is not ignored by git; .edition/.gitignore must ignore it (Edition writes `*` there when the file is missing)"
             ));
         }
     }
@@ -551,6 +583,8 @@ pub struct Loaded {
     pub skipped_dirs: Vec<String>,
     /// `PATH` entries added by `.edition/local.toml` on this machine.
     pub local_dirs: Vec<String>,
+    /// `{var.NAME}` values from this machine's vars file (see `machine_vars`).
+    pub machine_vars: BTreeMap<String, String>,
 }
 
 /// The effective user id, without libc: the owner of a file this process just created.
@@ -749,8 +783,10 @@ impl Loaded {
             trusted_dirs: Vec::new(),
             skipped_dirs: Vec::new(),
             local_dirs: Vec::new(),
+            machine_vars: BTreeMap::new(),
         };
         loaded.validate()?;
+        loaded.machine_vars = machine_vars()?;
         let local = load_local(&loaded.root)?.unwrap_or_default();
         let mut trust = loaded.cfg.run.trust_group_writable.clone();
         trust.extend(local.run.trust_group_writable.iter().cloned());
@@ -1052,14 +1088,17 @@ impl Loaded {
 
     /// A variable's value and whether it came from the environment (and so is treated
     /// as secret: printed by name, never recorded). `None` when it has no value.
+    /// `EDITION_VAR_NAME` comes first, then this machine's vars file, then `edition.toml`.
     pub fn var(&self, name: &str) -> Option<(String, bool)> {
         let v = self.cfg.vars.get(name)?;
         let env_key = format!("EDITION_VAR_{}", name.to_ascii_uppercase().replace('-', "_"));
-        match std::env::var(&env_key).ok().filter(|e| !e.is_empty()) {
-            Some(e) => Some((e, true)),
-            None if v.is_empty() => None,
-            None => Some((v.clone(), false)),
+        if let Some(e) = std::env::var(&env_key).ok().filter(|e| !e.is_empty()) {
+            return Some((e, true));
         }
+        if let Some(m) = self.machine_vars.get(name).filter(|m| !m.is_empty()) {
+            return Some((m.clone(), true));
+        }
+        (!v.is_empty()).then(|| (v.clone(), false))
     }
 
     /// Expands a leading `~/` in a configured path, and a whole `{var.NAME}`.

@@ -149,7 +149,7 @@ run = ["{var.deploy_script}", "release", "{commit}"]
 probe = ["curl", "-fsS", "https://staging.example.com/healthz"]
 
 [vars]
-deploy_script = ""   # per machine: EDITION_VAR_DEPLOY_SCRIPT (printed by name only)
+deploy_script = ""   # per machine: ~/.config/edition/vars.toml or EDITION_VAR_DEPLOY_SCRIPT (printed by name only)
 
 [remotes.origin]
 public = true        # pushes are scanned for internal notes first

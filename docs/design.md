@@ -266,8 +266,13 @@ remote tip is enough.
   digits, `.`, `_`, `/`, `-`; no leading `-`, no `..`), build labels (letters, digits,
   dots), versions (`MAJOR.MINOR.PATCH[-pre]`), channel names (lowercase, digits,
   hyphens), actor names (one printable line). Machine values may not start with `-`.
-- A `[vars]` value set to `""` must come from `EDITION_VAR_NAME` on the machine. Such
-  values are treated as secret: plans print `<var.NAME>`, environment variables are
+- A `[vars]` value set to `""` must come from the machine: `EDITION_VAR_NAME`, or else
+  the machine's vars file, `$XDG_CONFIG_HOME/edition/vars.toml` (default
+  `~/.config/edition/vars.toml`), a flat table such as `wrangler = "/path/to/wrangler"`
+  and `account_id = "..."` that every repository on the machine reads, so a cleared
+  environment or a new session needs nothing exported. The file must be owned by the
+  user, not be a link, and not be writable by group or others; only names a
+  repository's `[vars]` declares are read from it. Such values are treated as secret: plans print `<var.NAME>`, environment variables are
   printed by name only, and the ledger records each step's configured template
   (`{var.NAME}`), never expanded values.
 - Configured commands (channel `run` and `probe`, and checks) run with a **cleared
@@ -641,7 +646,8 @@ offset. Edition never reads it back.
 Placeholders in `run`, `probe`, `env`, `probe_env` and check commands, each a whole argument or value:
 `{commit}` (the verified SHA), `{version}`, `{build}`, `{channel}`, `{target}`,
 `{var.NAME}`. Environment variables Edition reads: `EDITION_ACTOR`, `EDITION_EVENTS`,
-`EDITION_VAR_<NAME>`, `XDG_CACHE_HOME` and `HOME` (where check trees go).
+`EDITION_VAR_<NAME>`, `XDG_CACHE_HOME` and `HOME` (where check trees go), `XDG_CONFIG_HOME`
+(where the machine's `edition/vars.toml` is).
 
 ## Roadmap
 

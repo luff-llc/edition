@@ -1281,8 +1281,11 @@ fn expand_cmd(c: &Ctx, template: &[String], vals: &[(&str, &str)]) -> Result<(Ve
             Some(n) if n.starts_with("var.") => {
                 let name = &n[4..];
                 let Some((v, secret)) = c.l.var(name) else {
+                    let file = crate::config::machine_vars_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "~/.config/edition/vars.toml".into());
                     return Err(format!(
-                        "needs EDITION_VAR_{} set for this machine",
+                        "needs var.{name} for this machine: set {name} = \"...\" in {file} (every repository on this machine), or EDITION_VAR_{}",
                         name.to_ascii_uppercase().replace('-', "_")
                     ));
                 };
