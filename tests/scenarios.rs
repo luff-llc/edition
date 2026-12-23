@@ -83,6 +83,47 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() -> std::io::R
 }
 
 #[test]
+fn a_commit_ahead_of_its_line_is_checked_before_it_is_pushed() {
+    let config = format!("{BASE_CONFIG}\n[release]\ncheck = [\"true\"]\n");
+    let (root, work) = project("ahead-check", &config, "0.6.0-dev");
+    let cut = edition(&work, &["cut", "0.6"]);
+    let cut = edition(&work, &["cut", "0.6", "--apply", "--confirm", &cut.receipt()]);
+    assert_eq!(cut.code, 0, "{}", cut.all());
+    git(&work, &["checkout", "-q", "release/0.6"]);
+    assert_eq!(edition(&work, &["bump", "0.6.0", "--apply"]).code, 0);
+    git(&work, &["commit", "-qam", "Version 0.6.0"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    let check = edition(&work, &["check"]);
+    assert_eq!(check.code, 0, "{}", check.all());
+    assert!(check.stderr.contains(&format!("{} is not pushed", &head[..8])), "{}", check.stderr);
+
+    // The commit still has to be on the line before it is tagged, and its result counts then.
+    let early = edition(&work, &["tag", "0.6.0"]);
+    assert_eq!(early.code, 1, "{}", early.all());
+    // Pushing the commit while it is being run does not stop the run.
+    let pushed = edition(
+        &work,
+        &["run", "--every", "1", "--", "sh", "-c", "git push -q origin release/0.6 && sleep 3 && echo done"],
+    );
+    assert_eq!(pushed.code, 0, "{}", pushed.all());
+    assert!(pushed.stdout.contains("done"), "{}", pushed.all());
+    let plan = edition(&work, &["tag", "0.6.0"]);
+    assert_eq!(plan.code, 0, "{}", plan.all());
+
+    // A commit that lacks the line's tip is refused, and is not called replaced.
+    let writer = other_clone(&root, "writer");
+    git(&writer, &["checkout", "-q", "-B", "release/0.6", "origin/release/0.6"]);
+    git(&writer, &["commit", "-q", "--allow-empty", "-m", "Another fix"]);
+    git(&writer, &["push", "-q", "origin", "release/0.6"]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "A local fix"]);
+    git(&work, &["fetch", "-q", "origin"]);
+    let diverged = edition(&work, &["check"]);
+    assert_eq!(diverged.code, 1, "{}", diverged.all());
+    assert!(diverged.stderr.contains("which does not contain it"), "{}", diverged.stderr);
+}
+
+#[test]
 fn a_release_tag_requires_a_passing_edition_check() -> std::io::Result<()> {
     let config = format!("{BASE_CONFIG}\n[release]\ncheck = [\"true\"]\n");
     let (_root, work) = project("release-check", &config, "0.6.0-dev");

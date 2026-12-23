@@ -166,7 +166,8 @@ pub fn pull_requests(l: &Loaded, git: &Git, view: &RemoteView, line: &str) -> Re
     else {
         return Ok(Prs::NoForge);
     };
-    let program = crate::steps::resolve_program("gh", &l.root, &l.run_path())?;
+    let program = crate::steps::resolve_program("gh", &l.root, &l.run_path())
+        .map_err(|e| format!("{e}{}", crate::steps::skipped_hint(&l.skipped_dirs)))?;
     let limit = PR_LIMIT.to_string();
     let out = std::process::Command::new(program)
         .env_clear()

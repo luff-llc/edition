@@ -72,7 +72,8 @@ same release. Each is easy to avoid once it is checked, and easy to miss when it
 ### Work on a line
 
 `edition run` starts a command only from a clean tracked checkout at a remote line's
-live tip. Edition passes the product, branch and commit to Pressroom through
+live tip, or at unpushed commits on top of it. Pushing the commit being run does not
+stop it; any other new tip does. Edition passes the product, branch and commit to Pressroom through
 `EDITION_RUN_LINE` and `EDITION_RUN_COMMIT`. It polls the remote every 60 seconds by
 default and terminates the command's process group if the line moves. Pressroom uses
 the same identity to end older waiting and running jobs on its machine.

@@ -114,6 +114,20 @@ pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf,
     Err(format!("{program} is not on the PATH commands run with ({path})"))
 }
 
+/// What to change when a program was not found and default directories were skipped for
+/// being group-writable. Empty when none were.
+pub fn skipped_hint(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = skipped.iter().map(|d| format!("{d:?}")).collect();
+    format!(
+        "; skipped for being group-writable: {} (to use one, set trust_group_writable = [{}] under [run] in edition.toml)",
+        skipped.join(", "),
+        list.join(", ")
+    )
+}
+
 impl Step {
     /// A step whose arguments are all safe to print and record (git, gh).
     pub fn plain(kind: Kind, what: &str, argv: Vec<String>, cwd: &Path) -> Step {
@@ -253,14 +267,7 @@ impl Plan {
                 continue;
             }
             s.program = resolve_program(&s.argv[0], &s.cwd, &path).map_err(|e| {
-                let hint = if self.skipped_dirs.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "; skipped for being group-writable: {} (list a directory in [run] trust_group_writable to use it)",
-                        self.skipped_dirs.join(", ")
-                    )
-                };
+                let hint = skipped_hint(&self.skipped_dirs);
                 format!("{}: {e}{hint}", s.what)
             })?;
         }
@@ -777,4 +784,14 @@ pub fn execute(
         }
     }
     Ok(Ran::Ran { outcomes, receipt, stopped })
+}
+
+#[cfg(test)]
+mod hint_tests {
+    #[test]
+    fn a_missing_program_names_the_setting_to_change() {
+        assert_eq!(super::skipped_hint(&[]), "");
+        let hint = super::skipped_hint(&["/opt/homebrew/bin".to_string()]);
+        assert!(hint.contains(r#"trust_group_writable = ["/opt/homebrew/bin"] under [run] in edition.toml"#), "{hint}");
+    }
 }

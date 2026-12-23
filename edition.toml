@@ -21,3 +21,8 @@ public = true
 [content]
 # The scenario tests contain deny-list examples on purpose.
 allow_paths = ["tests/**"]
+
+# Homebrew's bin is group-writable (admin) by design; gh lives there, and Edition needs gh
+# to see the pull requests in flight before a tag.
+[run]
+trust_group_writable = ["/opt/homebrew/bin"]

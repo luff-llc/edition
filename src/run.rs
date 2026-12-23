@@ -41,7 +41,8 @@ fn interruption_exit() -> Option<i32> {
 }
 
 /// `edition run` and `edition check`: the command runs only while this checkout is the
-/// live tip of its line, and is answered by an equivalent passing result when there is one.
+/// live tip of its line or commits added on top of it that are not pushed yet, and is
+/// answered by an equivalent passing result when there is one.
 pub fn on_line(
     config: &Loaded,
     git: Git,
@@ -59,11 +60,17 @@ pub fn on_line(
         return Err("HEAD moved while the remote was read; run again".into());
     }
     let tip = view.branch(&line).ok_or_else(|| format!("{line} has no tip on {remote}"))?;
-    if head != tip {
+    let tip = tip.to_string();
+    if head != tip && !git.is_ancestor(&tip, &head) {
+        let diverged = git.resolve(&tip).is_some() && !git.is_ancestor(&head, &tip);
         let (head, tip) = (&head[..8], &tip[..8]);
-        return Err(format!(
-            "{line} is at {tip} now; this checkout is {head}, which it replaced. Check out {tip} and run again."
-        ));
+        return Err(if diverged {
+            format!("{line} is at {tip} now; this checkout is {head}, which does not contain it. Bring {tip} into this checkout and run again.")
+        } else {
+            format!(
+                "{line} is at {tip} now; this checkout is {head}, which it replaced. Check out {tip} and run again."
+            )
+        });
     }
     let product = &config.cfg.product;
     if !crate::util::valid_ref(&line)
@@ -76,9 +83,12 @@ pub fn on_line(
     let dirty =
         git.run(&["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=untracked", "-z"])?;
     if !dirty.is_empty() {
-        return Err(format!("{line} is at {} and this checkout has tracked changes. Commit and push them or restore the tracked tree and run again.", &head[..8]));
+        return Err(format!("{line} is at {} and this checkout has tracked changes. Commit them or restore the tracked tree and run again.", &head[..8]));
     }
-    let watch = Watch { line: line.clone(), url: view.fetch_url.clone(), remote: remote.clone(), every };
+    if head != tip {
+        crate::warn!("edition: {} is not pushed; it is ahead of {line} at {}", &head[..8], &tip[..8]);
+    }
+    let watch = Watch { line: line.clone(), tip, url: view.fetch_url.clone(), remote: remote.clone(), every };
     supervise(config, git, &head, Some(watch), command, ask, release)
 }
 
@@ -99,9 +109,18 @@ fn inherited_context() -> std::collections::BTreeMap<String, String> {
 
 struct Watch {
     line: String,
+    /// The line's tip when the run was allowed: `HEAD`, or an ancestor of it.
+    tip: String,
     url: String,
     remote: String,
     every: u64,
+}
+
+impl Watch {
+    /// True when `tip` replaces the commit being run. Pushing that commit does not.
+    fn moved(&self, tip: &str, head: &str) -> bool {
+        tip != self.tip && tip != head
+    }
 }
 
 fn supervise(
@@ -148,7 +167,7 @@ fn supervise(
             .and_then(|_| git.ls_remote(&w.url))
             .map(|(heads, _)| heads.into_iter().find_map(|(name, sha)| (name == w.line).then_some(sha)))
         {
-            Ok(Some(tip)) if tip != head => {
+            Ok(Some(tip)) if w.moved(&tip, head) => {
                 plan.settle_release(false)?;
                 return Err(format!("{} moved to {} while this waited; run again on it", w.line, &tip[..8]));
             }
@@ -199,7 +218,7 @@ fn supervise(
         if let Some(result) = read.as_ref().and_then(|rx| rx.try_recv().ok()) {
             read = None;
             match result {
-                Ok(Some(tip)) if tip != head => {
+                Ok(Some(tip)) if w.moved(&tip, head) => {
                     let subject = read_subject(git.clone(), w.url.clone(), tip.clone());
                     end_group(&mut child)?;
                     let subject =
