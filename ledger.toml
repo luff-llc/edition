@@ -1,0 +1,24 @@
+# Edition ledger: what went where. Append-only; written by `edition`, never by hand.
+# A correction is a new entry; see Edition's docs/design.md.
+format = 2
+
+[[entry]]
+id = "2026-12-23T23:26:41Z/push-branch/1024878eb4/5d3b7bf2"
+at = "2026-12-23T23:26:41Z"
+by = "Xinchen Liu"
+action = "push-branch"
+product = "edition"
+ref = "release/0.1"
+commit = "1024878eb493d01a3ea0388410a5ecba9458fca7"
+tree = "b13d1d4655bfbeb8a5f6201aa996ffea7dea2284"
+result = "ok"
+prev = "0000000000000000000000000000000000000000000000000000000000000000"
+receipt = "5d3b7bf26b1eb67c8e475de6378874e8"
+note = "cut the 0.1 line"
+command = [
+  "publish release/0.1: git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never push --atomic --force-with-lease=refs/heads/release/0.1: https://github.com/luff-llc/edition.git 1024878eb493d01a3ea0388410a5ecba9458fca7:refs/heads/release/0.1",
+]
+steps = [
+  "create release/0.1 at 1024878eb4: exit 0",
+  "publish release/0.1: exit 0",
+]
