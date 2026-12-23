@@ -2,11 +2,17 @@
 product = "edition"
 
 [release]
-check = ["cargo", "test"]
+check = ["cargo", "test", "--locked"]
 
 [[version_files]]
 path = "Cargo.toml"
 after = "[package]"
+pattern = 'version = "{version}"'
+
+# `cargo install --locked` and `cargo test --locked` refuse a lock file that names another version.
+[[version_files]]
+path = "Cargo.lock"
+after = 'name = "edition"'
 pattern = 'version = "{version}"'
 
 [remotes.origin]
