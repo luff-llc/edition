@@ -99,7 +99,8 @@ while the remote cannot be read. Read-only commands work offline and say the rem
 state is unverified.
 
 `edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]` requires a clean
-tracked checkout at the live remote tip. It uses the current branch by default. On
+tracked checkout at the live remote tip, or at commits made on top of it that are not
+pushed yet, so a version commit can be checked before it is public. It uses the current branch by default. On
 a detached HEAD, supply `--line`. Edition checks the tip every 60 seconds by default
 and stops the command's process group if the line moves. It passes `EDITION_RUN_LINE`
 and `EDITION_RUN_COMMIT` to the command, which otherwise inherits your environment.
