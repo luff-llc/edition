@@ -18,7 +18,7 @@ pub struct Entry {
     pub id: String,
     pub at: String,
     pub by: String,
-    /// `deploy`, `push-branch`, `push-tag` or `open-pr`.
+    /// `deploy`, `claim-build`, `push-branch`, `push-tag` or `open-pr`.
     pub action: String,
     pub product: String,
     pub channel: Option<String>,
@@ -54,6 +54,13 @@ pub struct Entry {
     #[serde(default)]
     pub overrides: Vec<String>,
     pub note: Option<String>,
+}
+
+impl Entry {
+    /// True when this deploy reached its channel, whatever a later step did.
+    pub fn shipped(&self) -> bool {
+        self.action == "deploy" && matches!(self.result.as_str(), "ok" | "partial")
+    }
 }
 
 #[derive(Deserialize)]
@@ -299,6 +306,26 @@ pub fn append(git: &Git, path: &Path, e: &Entry) -> Result<Entry, String> {
     f.sync_all().map_err(|err| err.to_string())?;
     drop(lock);
     Ok(e)
+}
+
+/// The next build number for a platform whose builds the ledger counts: above every
+/// number any entry has used or claimed, whatever became of it, and above `after`.
+pub fn next_build(entries: &[Entry], platform: &str, after: u64) -> u64 {
+    entries
+        .iter()
+        .filter(|e| e.platform.as_deref() == Some(platform))
+        .filter_map(|e| e.build.as_deref()?.parse::<u64>().ok())
+        .fold(after, u64::max)
+        .saturating_add(1)
+}
+
+/// The build another channel of the platform already got from this commit and `channel`
+/// has not: moving a build along the channels keeps its number.
+pub fn build_to_move(entries: &[Entry], platform: &str, channel: &str, commit: &str) -> Option<String> {
+    let of_platform = || entries.iter().filter(|e| e.shipped() && e.platform.as_deref() == Some(platform));
+    let build = of_platform().rev().find(|e| e.commit == commit && e.build.is_some())?.build.clone();
+    let here = of_platform().any(|e| e.channel.as_deref() == Some(channel) && e.build == build);
+    build.filter(|_| !here)
 }
 
 /// The latest successful deploy to each channel.

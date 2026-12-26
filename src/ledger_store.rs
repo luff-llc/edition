@@ -273,6 +273,18 @@ impl<'a> Store<'a> {
     /// Appends one entry and publishes it with a compare-and-swap push. If another
     /// recorder pushed first, re-reads the branch, re-chains and tries again.
     pub fn append(&self, fetch_url: &str, push_url: &str, entry: &Entry) -> Result<Entry, String> {
+        self.append_if(fetch_url, push_url, entry, &|_| Ok(()))
+    }
+
+    /// `append`, only while `still` accepts the entries it would follow: asked again after
+    /// every lost race, so what it checks holds at the moment the entry lands.
+    pub fn append_if(
+        &self,
+        fetch_url: &str,
+        push_url: &str,
+        entry: &Entry,
+        still: &dyn Fn(&[Entry]) -> Result<(), String>,
+    ) -> Result<Entry, String> {
         let mut last_err = String::new();
         for _ in 0..ATTEMPTS {
             let base = self.sync(fetch_url)?;
@@ -281,6 +293,7 @@ impl<'a> Store<'a> {
             if let Some(done) = self.recorded(entry)? {
                 return Ok(done);
             }
+            still(&self.load_local()?)?;
             let (commit, written) = self.commit_on(base.as_deref(), entry)?;
             let lease = format!("--force-with-lease={}:{}", self.remote_ref(), base.clone().unwrap_or_default());
             let refspec = format!("{commit}:{}", self.remote_ref());

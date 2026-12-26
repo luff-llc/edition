@@ -366,6 +366,11 @@ impl Git {
             .collect()
     }
 
+    /// `object ref` for each tag on `commit` or an ancestor of it, a line each.
+    pub fn tags_on(&self, commit: &str) -> Result<String, String> {
+        self.run(&["for-each-ref", "--merged", commit, "--format=%(objectname) %(refname)", "refs/tags/"])
+    }
+
     /// When each tag was made: the tagger date of an annotated tag, else the commit date
     /// (seconds since the epoch).
     pub fn tag_dates(&self) -> Vec<(String, u64)> {

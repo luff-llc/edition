@@ -69,6 +69,8 @@ impl Default for Tags {
 pub struct Lines {
     #[serde(default = "d_line_branch")]
     pub branch: String,
+    /// What `main` adds to the version it carries (`1.4.0-dev`). Empty when `main` ships
+    /// where a suffix is refused, as an App Store version is: it then carries `1.4.0`.
     #[serde(default = "d_dev_suffix")]
     pub dev_suffix: String,
     #[serde(default = "d_hotfix")]
@@ -123,6 +125,10 @@ pub struct Check {
     pub run: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Give the check git history: a private repository at the deployed commit, with that
+    /// commit's ancestors and the tags on them, and nothing else.
+    #[serde(default)]
+    pub history: bool,
     pub note: Option<String>,
 }
 
@@ -135,6 +141,11 @@ pub struct Platform {
     pub build_file: Option<String>,
     /// Pattern with `{build}`, for example `versionCode = {build}`.
     pub build_pattern: Option<String>,
+    /// Edition numbers this platform's builds itself: the next number after every one on
+    /// the ledger, and always above this one (the last build made before Edition counted;
+    /// 0 for a new app). The number is claimed on the ledger before the channel's command
+    /// runs, so two builds never share one. Excludes `build_file` and `--build`.
+    pub build_after: Option<u64>,
     /// The platform's name in Concordance, when it differs.
     pub concordance: Option<String>,
 }
@@ -495,6 +506,8 @@ pub struct Config {
     /// The changelog read for in-flight work ("Unreleased" entries, later patches).
     #[serde(default = "d_changelog")]
     pub changelog: String,
+    /// The folder of release notes, one file per change (see `notes`).
+    pub notes: Option<String>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
     #[serde(default)]
@@ -752,7 +765,7 @@ pub const STORE_KINDS: &[&str] = &["app-store", "play-production"];
 
 /// Placeholders a command may use, each as a whole argument or environment value.
 /// Commands get the verified commit, never a ref name that could move.
-pub const PLACEHOLDERS: &[&str] = &["commit", "version", "build", "channel", "target", "target_host"];
+pub const PLACEHOLDERS: &[&str] = &["commit", "version", "build", "channel", "target", "target_host", "notes"];
 
 /// A target's host, for an owner check keyed by it: the host of a URL, lower-cased, else the
 /// target itself when it is one lower-case word.
@@ -882,6 +895,14 @@ impl Loaded {
         if !inside(&c.changelog) {
             errs.push(format!("changelog `{}` must be a relative path inside the repository", c.changelog));
         }
+        if let Some(n) = c.notes.as_deref().filter(|n| !inside(n) || n.starts_with([':', '-']) || n.ends_with('/')) {
+            errs.push(format!("notes `{n}` must be a relative path inside the repository"));
+        }
+        if !c.lines.dev_suffix.is_empty()
+            && crate::version::Version::parse(&format!("0.0.0-{}", c.lines.dev_suffix)).is_err()
+        {
+            errs.push(format!("lines.dev_suffix `{}` cannot be part of a version", c.lines.dev_suffix));
+        }
         for vf in &c.version_files {
             if !inside(&vf.path) {
                 errs.push(format!("version_files path `{}` must be a relative path inside the repository", vf.path));
@@ -924,6 +945,7 @@ impl Loaded {
             match ck.kind.as_str() {
                 "command" if ck.run.is_empty() => errs.push(format!("check {name}: run must not be empty")),
                 "command" => {}
+                "parity" if ck.history => errs.push(format!("check {name}: history is for command checks")),
                 "parity" if c.concordance.is_none() => {
                     errs.push(format!("check {name}: a parity check needs [concordance]"))
                 }
@@ -940,6 +962,11 @@ impl Loaded {
                 }
                 (None, None) => {}
                 _ => errs.push(format!("platforms.{name}: build_file and build_pattern go together")),
+            }
+            if p.build_after.is_some() && p.build_file.is_some() {
+                errs.push(format!(
+                    "platforms.{name}: build numbers come from the ledger (build_after) or from build_file, not both"
+                ));
             }
         }
         for (name, r) in &c.repos {
@@ -972,6 +999,9 @@ impl Loaded {
                     continue;
                 }
                 match whole_placeholder(a) {
+                    Some("notes") if c.notes.is_none() => {
+                        errs.push(format!("{what}: {{notes}} needs `notes`, the folder of release notes"))
+                    }
                     Some(n) if PLACEHOLDERS.contains(&n) => {}
                     Some(n) if n.strip_prefix("var.").is_some_and(|v| c.vars.contains_key(v)) => {}
                     Some(n) => errs.push(format!("{what}: unknown placeholder {{{n}}}")),
@@ -1012,7 +1042,7 @@ impl Loaded {
                 && !STORE_KINDS.contains(&ch.kind.as_str());
             match &ch.owner {
                 None if exclusive => errs.push(format!(
-                    "channel {name}: a {} {} has one owner at a time: add [channels.{name}.owner] with `run` (the owner check the deploy runs inside) or `none = \"why\"`",
+                    "channel {name}: a {} {} has one owner at a time, and `owner` says how that is kept. Add one of these lines under [channels.{name}]:\n      owner = {{ none = \"WHY NOTHING ELSE CAN CHANGE IT\" }}\n      owner = {{ run = [\"OWNER-CHECK\", \"{{target_host}}\", \"--\"] }}   # refuses, or runs the deploy that follows it",
                     ch.tier.name(),
                     ch.kind
                 )),
@@ -1073,6 +1103,11 @@ impl Loaded {
                 errs.push(format!(
                     "channel {name}: the {} tier never takes an approval (tier policy is built in); remove `approval`",
                     ch.tier.name()
+                ));
+            }
+            if ch.tier == Tier::Staging && ch.is_registry() && c.lines.dev_suffix.is_empty() {
+                errs.push(format!(
+                    "channel {name}: with no lines.dev_suffix, main carries a release's own version, which a staging registry would use up"
                 ));
             }
             if ch.tier != Tier::Prod && ch.allow_prerelease {
@@ -1187,6 +1222,14 @@ impl Loaded {
 
     pub fn line_branch_name(&self, line: &str) -> String {
         self.line_branch.render(&[("line", line)]).unwrap_or_else(|_| format!("release/{line}"))
+    }
+
+    /// What `main` builds as while it carries `major.minor.0`.
+    pub fn dev_version(&self, major: u64, minor: u64) -> String {
+        match self.cfg.lines.dev_suffix.as_str() {
+            "" => format!("{major}.{minor}.0"),
+            s => format!("{major}.{minor}.0-{s}"),
+        }
     }
 
     pub fn final_tag_name(&self, version: &str) -> String {

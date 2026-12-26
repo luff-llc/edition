@@ -52,7 +52,8 @@ same release. Each is easy to avoid once it is checked, and easy to miss when it
 ### Lines and versions
 
 - `main` carries the next version and always builds as `X.Y.0-dev` (the suffix is
-  configurable). `verify` fails when `main` builds as anything else, or when its version
+  configurable, and empty for an app whose `main` ships where one is refused, such as the
+  App Store: `main` then carries the plain version it will release). `verify` fails when `main` builds as anything else, or when its version
   is not ahead of the newest release line.
 - `release/X.Y` (the pattern is configurable) carries a shipped line. Its version files
   say the release it will tag next: `0.5.2`, then `0.5.3` after a hotfix.
@@ -396,7 +397,8 @@ are three kinds of gate:
     and removed when it ends. Nothing one check writes reaches the next.
   - **What a tree may hold.** A path component git treats as `.git` (in any case, with
     trailing dots or spaces, an NTFS stream suffix, as `git~1`, or with the code points
-    HFS+ ignores), a link that is absolute or contains `..`, or two paths that are the same
+    HFS+ ignores), a link that is absolute or leads out of the tree (followed through the
+    written tree, link by link, as the system would), or two paths that are the same
     on this file system (by case or Unicode normalisation) refuse the run. A submodule's
     place is an empty directory. `[check_tree] max_entries` (default 100 000),
     `max_file_bytes` (256 MiB), `max_total_bytes` (2 GiB) and `max_listing_bytes` (32 MiB,
@@ -409,9 +411,11 @@ are three kinds of gate:
     private. A check runs in `<that>/<receipt>-<n>/tree` with `GIT_CEILING_DIRECTORIES`
     set to the tree's parent, and may not declare `GIT_DIR`, `GIT_WORK_TREE` or any other
     variable that points git at a repository or configuration. The tree has no `.git`,
-    so `git` in a check finds no repository at all: a check cannot read history, tags or
-    other commits, and one that needs them cannot be an Edition check (run it in CI on
-    the tag instead).
+    so `git` in a check finds no repository at all.
+  - **History.** A check that sets `history = true` gets a private repository beside its
+    tree: HEAD at the deployed commit, its ancestors and the tags on them, borrowed from the
+    clone's objects. It has no branches, remotes, hooks or configuration of the clone's, and
+    goes with the tree. The tags are bound in the plan.
   - **Ownership.** One lock, `<that>/.lock`, is held while a tree's directory is created
     and while stale ones are swept. The directory is made with `mkdir`, which fails if
     anything is there: a link, a leftover worktree or any other directory refuses the run
@@ -442,13 +446,34 @@ are three kinds of gate:
 `[platforms.NAME]` lists what the product ships: `ios`, `android`, `home`, `js`. The
 version is shared; each platform may declare a build-number file and pattern. With a
 Concordance catalog configured, a staging or prod deploy of a platform needs a build label,
-from `--build` or the platform's build file. A library has no build number: a channel of
+from `--build`, the build file or the ledger (below). A library has no build number: a channel of
 `kind = "registry"` (Maven, npm, crates.io) takes the release version as its build when
 neither gives one, and the plan says so. A channel names its platform; `status` shows,
-for each tier, the version and build each platform holds, side by side, from the ledger. When a Concordance catalog is configured, each
-staging or prod deploy of a platform records the build with
-`concordance log uploaded <release> --platform <p> --build <b> --commit <sha>`, keyed by
-the ledger entry so a retry never records it twice.
+for each tier, the version and build each platform holds, side by side, from the ledger. The
+ledger is where an upload is recorded, when it happens. The Concordance catalog is a file in
+a checkout, so a deploy does not touch it: `edition bump` writes the uploads it lacks with
+`concordance log uploaded`, in the version commit being made anyway, and `edition record`
+does it alone. Each is keyed by channel, commit and build, so none is written twice;
+`verify` says how many are waiting.
+
+With `build_after = N`, Edition numbers the platform's builds: the next one after every
+number on the ledger for that platform, whatever became of it, and above `N`. The number is
+published on the ledger branch (`claim-build`, a compare-and-swap that checks the number is
+still free) after the receipt is spent and before anything else runs. A build that fails
+leaves its number spent. A commit another channel of the platform already got keeps its
+number on the next channel. `--build` is refused there.
+
+### Release notes
+
+`notes` names a folder with one TOML file per change (`Note` in `src/notes.rs`). A note is
+new to a channel when no build that reached it had the file, so nothing is moved or deleted
+to make a build, a failed build loses no notes, and a channel that skips builds still gets
+all of them. The plan shows the text, binds it, and the ledger entry names the files.
+
+A feature names its plan: a Concordance `item`, which the release for the build's version
+must carry, or a `version`. In any other version's build it is refused, unless a build of
+its own version already shipped it on some channel. `edition notes <channel>` applies the
+same rules to HEAD, for a pull request.
 
 ### Pins
 
@@ -614,11 +639,12 @@ offset. Edition never reads it back.
 | `ledger_branch` | the orphan branch that holds the ledger (default `edition/ledger`) |
 | `ledger` | where an in-tree ledger from before the ledger branch lives, for `edition ledger migrate` (default `releases/ledger.toml`) |
 | `[tags] final`, `prerelease`, `prerelease_files` | tag templates (`v{version}`, `v{version}-rc.{n}`); what version files say at a candidate (`base` or `full`) |
-| `[lines] branch`, `dev_suffix`, `hotfix_branch` | `release/{line}`; `dev`; `hotfix/{version}` |
+| `[lines] branch`, `dev_suffix`, `hotfix_branch` | `release/{line}`; `dev` (may be empty); `hotfix/{version}` |
 | `[[version_files]] path`, `pattern`, `after` | where the version is stated |
 | `changelog` | the changelog read for in-flight work (default `CHANGELOG.md`; a relative path inside the repository) |
-| `[platforms.P] build_file`, `build_pattern`, `concordance` | per-platform build number; the platform's name in Concordance |
-| `[checks.C] kind`, `run`, `env`, `note` | `command` or `parity` |
+| `notes` | the folder of release notes, one file per change |
+| `[platforms.P] build_file`, `build_pattern`, `build_after`, `concordance` | per-platform build number, read from a file or counted on the ledger above `build_after`; the platform's name in Concordance |
+| `[checks.C] kind`, `run`, `env`, `history`, `note` | `command` or `parity`; whether the check sees git history |
 | `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version |
 | `[repos.R] path`, `remote`, `final_tag` | another repository that pins point into |
 | `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency |
@@ -637,7 +663,7 @@ offset. Edition never reads it back.
 | `[verify] superseded_days` | warn about a release superseded by the next patch within this many days of its tag (default 7; 0 turns it off) |
 
 Placeholders in `run`, `probe`, `env`, `probe_env` and check commands, each a whole argument or value:
-`{commit}` (the verified SHA), `{version}`, `{build}`, `{channel}`, `{target}`,
+`{commit}` (the verified SHA), `{version}`, `{build}`, `{notes}`, `{channel}`, `{target}`,
 `{var.NAME}`. Environment variables Edition reads: `EDITION_ACTOR`, `EDITION_EVENTS`,
 `EDITION_VAR_<NAME>`, `XDG_CACHE_HOME` and `HOME` (where check trees go).
 

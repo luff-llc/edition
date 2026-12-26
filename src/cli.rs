@@ -31,6 +31,11 @@ USAGE
                                          an equivalent passing result answers it
   edition reuse key -- COMMAND [ARGS...] print the result key and what it is made of
   edition reuse show <key>               print a result and every request it answered
+  edition notes <channel>                what the next build of HEAD brings to a channel (exit 1
+                                         when its notes or a feature's plan would refuse it)
+  edition changelog <channel>            every build a channel got and its notes, as Markdown
+  edition record                         write uploads into the Concordance catalog (local; bump
+                                         does it too)
   edition ledger [--channel C]           print the ledger (from the ledger branch)
   edition ledger migrate                 move an in-tree ledger file to the ledger branch
   edition ledger reconcile [--abandon]   publish outcomes a crash or outage left unpublished
@@ -43,7 +48,7 @@ OPTIONS
   --confirm <receipt>   run outward steps: the receipt the dry run of this exact plan printed
   --online              read the remote live for status, plan and verify (outward plans always do)
   --by <who>            recorded actor (default $EDITION_ACTOR, then git user.name)
-  --build <label>       build label for app channels
+  --build <label>       build label for app channels (not where the ledger counts builds)
   --approved-by <who>   approval for prod channels that need one
   --at <ref>            commit to cut or tag (default: the branch tip)
   --note <text>         note recorded in the ledger
@@ -254,6 +259,9 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         "status" => commands::status(&ctx),
         "plan" => commands::plan(&ctx, need(p, 1, "version")?),
         "bump" => commands::bump(&ctx, need(p, 1, "version")?),
+        "record" => commands::record_uploads(&ctx),
+        "notes" => commands::notes(&ctx, need(p, 1, "channel")?),
+        "changelog" => commands::changelog(&ctx, need(p, 1, "channel")?),
         "cut" => commands::cut(&ctx, need(p, 1, "line (X.Y)")?),
         "rc" => commands::rc(&ctx, need(p, 1, "version")?),
         "tag" => commands::tag(&ctx, need(p, 1, "version")?),

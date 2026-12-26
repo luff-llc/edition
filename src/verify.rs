@@ -60,6 +60,12 @@ pub fn run(l: &Loaded, online: bool) -> Report {
     lines(l, &git, &view, &mut r);
     tag_versions(l, &git, &view, &mut r);
     superseded(l, &git, &mut r);
+    if let Some(tip) = view.branch(&l.cfg.main).filter(|_| l.cfg.notes.is_some()) {
+        match crate::notes::read(l, &git, tip) {
+            Ok(n) => r.ok.push(format!("{} release note(s) on {} are well formed", n.len(), l.cfg.main)),
+            Err(bad) => r.errors.extend(bad),
+        }
+    }
     pins(l, &git, online, &mut r);
     ledger_checks(l, &git, &view, &mut r);
     crate::content::verify(l, &git, &mut r);
@@ -100,10 +106,15 @@ fn main_version(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
             let newest_line = release_lines(l, view).last().map(|(line, _, _)| line.clone());
             match parsed {
                 Err(e) => r.errors.push(format!("{main_ref}: {e}")),
-                Ok(p) if p.pre.as_deref() != Some(dev.as_str()) => r.errors.push(format!(
-                    "{main_ref} builds as {v}; main should build as the next version with -{dev} (for example {}.{}.0-{dev})",
-                    p.major,
-                    p.minor + 1
+                Ok(p) if p.pre.as_deref().unwrap_or("") != dev => r.errors.push(format!(
+                    "{main_ref} builds as {v}; main should build as the next version{} (for example {}){}",
+                    if dev.is_empty() { String::new() } else { format!(" with -{dev}") },
+                    l.dev_version(p.major, p.minor + 1),
+                    if p.is_final() {
+                        ", or set `dev_suffix = \"\"` under [lines] if main ships where a suffix is refused, such as the App Store"
+                    } else {
+                        ""
+                    }
                 )),
                 Ok(p) => {
                     let ahead = newest_line
@@ -428,6 +439,20 @@ fn concordance_checks(l: &Loaded, entries: &[ledger::Entry], r: &mut Report) {
     if l.cfg.concordance.is_none() {
         return;
     }
+    // Uploads the catalog's log does not have yet are no disagreement.
+    let waiting: Vec<String> = match crate::concordance::unrecorded(l, entries) {
+        Ok(u) => u.into_iter().map(|u| u.key).collect(),
+        Err(e) => {
+            r.errors.push(e);
+            return;
+        }
+    };
+    if !waiting.is_empty() {
+        r.warnings.push(format!(
+            "{} upload(s) on the ledger are not in the Concordance catalog yet; `edition record` or the next `edition bump` writes them",
+            waiting.len()
+        ));
+    }
     let recorded: Vec<&ledger::Entry> = entries
         .iter()
         .filter(|e| e.action == "deploy" && e.result == "ok" && e.build.is_some())
@@ -442,7 +467,7 @@ fn concordance_checks(l: &Loaded, entries: &[ledger::Entry], r: &mut Report) {
     };
     r.ok.push(format!("Concordance tracker read ({} release(s) listed)", releases.len()));
     // The latest build per (release, platform) in the ledger must match Concordance.
-    let mut latest: Vec<(String, String, String, String)> = Vec::new();
+    let mut latest: Vec<(String, String, String, String, String)> = Vec::new();
     for e in recorded {
         let ch = e.channel.as_ref().and_then(|c| l.cfg.channels.get(c));
         let Some(platform) = ch.and_then(|c| c.platform.clone()) else { continue };
@@ -451,16 +476,18 @@ fn concordance_checks(l: &Loaded, entries: &[ledger::Entry], r: &mut Report) {
         let base = Version::parse(version).map(|v| v.base().to_string()).unwrap_or_else(|_| version.to_string());
         let Some(rid) = crate::concordance::release_id(l, &base) else { continue };
         let build = e.build.clone().unwrap_or_default();
-        latest.retain(|(r0, p0, _, _)| !(r0 == &rid && p0 == &platform));
-        latest.push((rid, platform, build, e.id.clone()));
+        let key = crate::concordance::upload_key(e);
+        latest.retain(|(r0, p0, _, _, _)| !(r0 == &rid && p0 == &platform));
+        latest.push((rid, platform, build, e.id.clone(), key));
     }
-    for (rid, platform, build, id) in latest {
+    for (rid, platform, build, id, key) in latest {
         match releases.iter().find(|x| x.id == rid) {
             None => r.warnings.push(format!(
                 "ledger {id}: release {rid} is not among Concordance's listed releases (add it to tracker/releases.yaml)"
             )),
             Some(rel) => match rel.builds.get(&platform) {
                 Some(b) if *b == build => r.ok.push(format!("Concordance {rid} {platform} build {b} matches the ledger")),
+                _ if waiting.contains(&key) => {}
                 other => r.errors.push(format!(
                     "Concordance {rid} says {platform} build {}, the ledger says {build} (record it: concordance log uploaded {rid} --platform {platform} --build {build})",
                     other.map(String::as_str).unwrap_or("none")
