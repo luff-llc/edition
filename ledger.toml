@@ -63,3 +63,23 @@ steps = [
   "create release/0.2 at 2716dfc60e: exit 0",
   "publish release/0.2: exit 0",
 ]
+
+[[entry]]
+id = "2026-12-26T21:25:46Z/push-tag/1023ccbc30/bd3f6c4c"
+at = "2026-12-26T21:25:46Z"
+by = "Xinchen Liu"
+action = "push-tag"
+product = "edition"
+ref = "v0.2.0"
+commit = "1023ccbc302251de3e8cd7ffac1a820cb70ab05f"
+tree = "f1a5b0ba5c85186d6fba0d5f7ab94309d090f7db"
+result = "ok"
+prev = "801d1be70df6f0acc5e61cf494b909a1b7b32c872e3be5d5ed25784252adf085"
+receipt = "bd3f6c4c34db92412d21e825f85186a3"
+command = [
+  "publish v0.2.0: git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never push --atomic --force-with-lease=refs/tags/v0.2.0: https://github.com/luff-llc/edition.git refs/tags/v0.2.0",
+]
+steps = [
+  "tag 1023ccbc30 as v0.2.0: exit 0",
+  "publish v0.2.0: exit 0",
+]
