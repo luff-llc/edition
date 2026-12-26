@@ -598,6 +598,10 @@ fn concordance_builds_must_match_the_ledger() {
     write(&work, "spec/app/tracker/log.jsonl", &format!("{{\"key\": \"edition:testflight-internal:{tip}:42\"}}\n"));
     let v = edition(&work, &["verify"]);
     assert!(v.stdout.contains("Concordance 0.6.0 says ios build 41, the ledger says 42"), "{}", v.stdout);
+    // A log that cannot be read does not hold up a version change.
+    write(&work, "spec/app/tracker/log.jsonl", "not json\n");
+    let bump = edition(&work, &["bump", "0.7.0-dev", "--apply"]);
+    assert!(bump.code == 0 && bump.stderr.contains("log.jsonl line 1"), "{}", bump.all());
 }
 
 /// A fake `concordance` whose `track` reports release 1.2.0 with the given readiness.

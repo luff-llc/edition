@@ -8,8 +8,10 @@
 //! record alone says what is new, so every channel gets what its own readers have not seen
 //! (a TestFlight build the fixes since the last one, an App Store release everything since
 //! the last App Store release), and no old commit has to be in the clone. Nothing is moved
-//! or deleted when a build is made. A file a channel was told about is spent there: the same
-//! file with other words is refused, because its readers would never see them.
+//! or deleted when a build is made. A file is one change: a channel that was told about it is
+//! not told again, whatever its words are now. `edition notes` refuses other words, where a
+//! pull request can still give a new change its own file; a build does not, since a tag or
+//! an older commit cannot be edited.
 //!
 //! A feature names its plan. It ships in a build of the version it is planned for, or in a
 //! later one once it is out; so it cannot slip into a build meant for fixes. What is called
@@ -29,7 +31,8 @@ use std::io::Read;
 pub enum Kind {
     /// Work that waits for the version it is planned for.
     Feature,
-    /// Anything that may go in the next build, small improvements included.
+    /// Something that was there and is better now. It goes in the next build, like a fix.
+    Better,
     Fix,
 }
 
@@ -66,10 +69,22 @@ fn hidden(c: char) -> bool {
 }
 
 impl Kind {
+    /// Every kind, in the order a build lists them.
+    const ALL: [Kind; 3] = [Kind::Feature, Kind::Better, Kind::Fix];
+
     fn name(self) -> &'static str {
         match self {
             Kind::Feature => "feature",
+            Kind::Better => "better",
             Kind::Fix => "fix",
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Kind::Feature => "New",
+            Kind::Better => "Better",
+            Kind::Fix => "Fixed",
         }
     }
 }
@@ -84,9 +99,14 @@ impl Note {
         if n.note.chars().count() > MAX_NOTE {
             return Err(format!("`note` is over {MAX_NOTE} characters"));
         }
+        if crate::util::redact(&n.note) != n.note {
+            return Err("`note` holds a link with a login or a query, which the ledger never keeps".into());
+        }
         match (n.kind, &n.item, &n.version) {
-            (Kind::Fix, None, None) => {}
-            (Kind::Fix, _, _) => return Err("a fix goes in the next build, so it takes no `item` or `version`".into()),
+            (Kind::Fix | Kind::Better, None, None) => {}
+            (Kind::Fix | Kind::Better, _, _) => {
+                return Err("only a feature waits for a version, so this takes no `item` or `version`".into())
+            }
             (Kind::Feature, Some(i), None) if !i.trim().is_empty() => {}
             (Kind::Feature, None, Some(v)) => {
                 if !Version::parse(v)?.is_final() {
@@ -161,9 +181,22 @@ pub type Notes = BTreeMap<String, Note>;
 /// `(kind, name, text)` of a note a ledger entry keeps.
 fn told(line: &str) -> Option<(Kind, &str, &str)> {
     let (kind, rest) = line.split_once(' ')?;
-    let kind = [Kind::Feature, Kind::Fix].into_iter().find(|k| k.name() == kind)?;
+    let kind = Kind::ALL.into_iter().find(|k| k.name() == kind)?;
     let (name, text) = rest.split_once(": ")?;
     Some((kind, name, text))
+}
+
+/// The notes a ledger entry keeps, each with its line. A line that is no note is reported and
+/// left out: an entry cannot be edited, so it must not stop every later build.
+fn told_by(e: &Entry) -> Vec<(Kind, &str, &str)> {
+    let read = |line| {
+        let note = told(line);
+        if note.is_none() {
+            crate::warn!("edition: ledger {}: {line:?} is not a note; left out", e.id);
+        }
+        note
+    };
+    e.notes.iter().filter_map(|line| read(line)).collect()
 }
 
 type Files = Vec<(String, String)>;
@@ -200,6 +233,9 @@ fn files(git: &Git, commit: &str, dir: &str) -> Result<(Files, Vec<String>), Str
         });
         Ok(())
     })?;
+    if texts.len() != names.len() {
+        return Err(format!("read {} of {} notes at {commit}", texts.len(), names.len()));
+    }
     let mut named = Vec::new();
     for (name, text) in names.into_iter().zip(texts) {
         match text {
@@ -210,13 +246,25 @@ fn files(git: &Git, commit: &str, dir: &str) -> Result<(Files, Vec<String>), Str
     Ok((named, bad))
 }
 
-/// Every note at `commit`. All the files that are not well-formed notes are named.
-pub fn read(l: &Loaded, git: &Git, commit: &str) -> Result<Notes, Vec<String>> {
+/// The note in a file. The configuration moves on (a platform is renamed), so what a note
+/// names is checked only until it is out.
+fn note(l: &Loaded, text: &str, is_out: bool) -> Result<Note, String> {
+    let n = Note::parse(text)?;
+    if !is_out {
+        n.check_names(l)?;
+    }
+    Ok(n)
+}
+
+/// Every note at `commit`, given the ledger's entries. All the files that are not
+/// well-formed notes are named.
+pub fn read(l: &Loaded, git: &Git, entries: &[Entry], commit: &str) -> Result<Notes, Vec<String>> {
     let Some(dir) = l.cfg.notes.as_deref() else { return Ok(Notes::new()) };
     let (named, mut bad) = files(git, commit, dir).map_err(|e| vec![e])?;
+    let out: Vec<&str> = entries.iter().filter(|e| e.shipped()).flat_map(told_by).map(|(_, name, _)| name).collect();
     let mut notes = Notes::new();
     for (name, text) in named {
-        match Note::parse(&text).and_then(|n| n.check_names(l).map(|()| n)) {
+        match note(l, &text, out.contains(&name.as_str())) {
             Ok(n) => drop(notes.insert(name, n)),
             Err(e) => bad.push(format!("{dir}/{name}.toml: {e}")),
         }
@@ -234,6 +282,8 @@ pub struct Bundle {
     pub new: Notes,
     /// Features this build may not carry.
     pub refused: Vec<String>,
+    /// Files whose words are not the ones the channel was told.
+    pub reworded: Vec<String>,
 }
 
 impl Bundle {
@@ -260,25 +310,28 @@ pub fn bundle(
     let Some(dir) = l.cfg.notes.as_deref() else { return Ok(Bundle::default()) };
     let platform = l.cfg.channels.get(channel).and_then(|c| c.platform.as_deref());
     // Every telling of each note, on any channel.
-    let mut out: BTreeMap<&str, Vec<(&Entry, &str)>> = BTreeMap::new();
+    let mut out: BTreeMap<&str, Vec<(&Entry, Kind, &str)>> = BTreeMap::new();
     for e in entries.iter().filter(|e| e.shipped()) {
-        for line in &e.notes {
-            let (_, name, _) = told(line).ok_or_else(|| vec![format!("ledger {}: {line:?} is not a note", e.id)])?;
-            out.entry(name).or_default().push((e, line));
+        for (kind, name, text) in told_by(e) {
+            out.entry(name).or_default().push((e, kind, text));
         }
     }
     let (named, mut bad) = files(git, commit, dir).map_err(|e| vec![e])?;
     let mut new = Notes::new();
+    // Every feature in the build's commit, told or not.
+    let mut features = Notes::new();
+    let mut reworded = Vec::new();
     for (name, text) in named {
         let before = out.get(name.as_str()).map(Vec::as_slice).unwrap_or_default();
-        let here = before.iter().find(|(e, _)| e.channel.as_deref() == Some(channel));
-        // The configuration moves on (a platform is renamed); a note that is out stays good.
-        let note =
-            Note::parse(&text).and_then(|n| if before.is_empty() { n.check_names(l).map(|()| n) } else { Ok(n) });
+        let here = before.iter().find(|(e, _, _)| e.channel.as_deref() == Some(channel));
+        let note = note(l, &text, !before.is_empty());
+        if let Some(n) = note.as_ref().ok().filter(|n| n.kind == Kind::Feature) {
+            features.insert(name.clone(), n.clone());
+        }
         match (note, here) {
             (Ok(n), _) if !n.is_for(platform) => {}
-            (Ok(n), Some((_, line))) if n.told(&name) != *line => bad.push(format!(
-                "{dir}/{name}.toml: {channel} was already told \"{line}\", so its readers would not see the new words; restore them and give the new change a file of its own"
+            (Ok(n), Some((_, kind, was))) if (n.kind, n.note.as_str()) != (*kind, *was) => reworded.push(format!(
+                "{dir}/{name}.toml: {channel} was already told \"{was}\" and will not be told the new words; rename the file if it should be"
             )),
             (_, Some(_)) => {}
             (Ok(n), None) => drop(new.insert(name, n)),
@@ -288,24 +341,30 @@ pub fn bundle(
     if !bad.is_empty() {
         return Err(bad);
     }
+    let one = |e: String| vec![e];
+    let base = |v: &str| Version::parse(v).map(|v| v.base());
+    // Out in this version or an earlier one, a feature is no surprise in this build; an
+    // earlier version than the one it came out in still may not carry it. A dev build is no
+    // release, should one ever be on the ledger.
+    let is_out = |name: &str, build: &Version| {
+        out.get(name).into_iter().flatten().any(|(e, kind, _)| {
+            *kind == Kind::Feature
+                && e.tier.as_deref() != Some("dev")
+                && e.version.as_deref().is_some_and(|v| base(v).is_ok_and(|v| v <= *build))
+        })
+    };
     let mut refused = Vec::new();
-    if new.values().any(|n| n.kind == Kind::Feature) {
-        let one = |e: String| vec![e];
-        let base = |v: &str| Version::parse(v).map(|v| v.base());
+    let opens = Version::parse(version).is_ok_and(|v| v.is_final() && v.patch == 0);
+    if opens || !features.is_empty() {
         let build = base(version).map_err(|e| one(format!("features need a build version: {e}")))?;
-        let releases = if new.values().any(|n| n.item.is_some()) {
-            crate::concordance::releases(l).map_err(one)?
-        } else {
-            Vec::new()
-        };
-        for (name, n) in new.iter().filter(|(_, n)| n.kind == Kind::Feature) {
-            // Out on another channel in this version or an earlier one, it is no surprise
-            // here; an earlier version than the one it came out in still may not carry it.
-            let line = n.told(name);
-            let is_out = out.get(name.as_str()).into_iter().flatten().any(|(e, told)| {
-                *told == line && e.version.as_deref().is_some_and(|v| base(v).is_ok_and(|v| v <= build))
-            });
-            if !is_out && !n.planned_for(l, &releases, &build.to_string()) {
+        let asks = |(name, n): (&String, &Note)| n.item.is_some() && (opens || !is_out(name, &build));
+        let releases =
+            if features.iter().any(asks) { crate::concordance::releases(l).map_err(one)? } else { Vec::new() };
+        let planned = |n: &Note| n.planned_for(l, &releases, &build.to_string());
+        // The gate looks at all the build carries, so one of an earlier version is refused
+        // even where its channel was told about the feature in a later one.
+        for (name, n) in features.iter().filter(|(_, n)| n.is_for(platform)) {
+            if !is_out(name, &build) && !planned(n) {
                 refused.push(format!(
                     "{dir}/{name}.toml: \"{}\" is planned {}, and this build is {build}; take it out of this build or change its plan",
                     n.note,
@@ -313,8 +372,14 @@ pub fn bundle(
                 ));
             }
         }
+        // Fixes go out as patches; the next minor version waits for what it is for.
+        if opens && !features.values().any(planned) {
+            refused.push(format!(
+                "{build} opens a new version, and no feature in {dir}/ is planned for it; ship this as a patch of the version before, or add the feature's note"
+            ));
+        }
     }
-    Ok(Bundle { new, refused })
+    Ok(Bundle { new, refused, reworded })
 }
 
 /// The most text a channel of this kind takes: TestFlight's "What to Test" and the App
@@ -327,7 +392,7 @@ pub fn limit(kind: &str) -> Option<usize> {
     }
 }
 
-/// The notes as text: features under "New", then fixes under "Fixed", a line each. Notes
+/// The notes as text: a heading for each kind there is, and a line for each note. Notes
 /// that do not fit in `limit` are counted on the last line. The limit is held in UTF-16
 /// units, the largest count a store may use.
 pub fn text(notes: &[(Kind, &str)], bullet: &str, limit: Option<usize>) -> String {
@@ -337,12 +402,12 @@ pub fn text(notes: &[(Kind, &str)], bullet: &str, limit: Option<usize>) -> Strin
     let render = |shown: usize| {
         let mut out: Vec<String> = Vec::new();
         let mut left = shown;
-        for (kind, head) in [(Kind::Feature, "New"), (Kind::Fix, "Fixed")] {
+        for kind in Kind::ALL {
             let lines: Vec<String> =
                 notes.iter().filter(|(k, _)| *k == kind).take(left).map(|(_, n)| format!("{bullet} {n}")).collect();
             left -= lines.len();
             if !lines.is_empty() {
-                out.push(format!("{head}\n{}", lines.join("\n")));
+                out.push(format!("{}\n{}", kind.heading(), lines.join("\n")));
             }
         }
         if shown < notes.len() {
@@ -365,12 +430,37 @@ fn markdown(text: &str) -> String {
     })
 }
 
+/// Whether the change from `base` to HEAD says what it brings: a new note, or a commit
+/// that ends with `Note: none, WHY`.
+pub fn stated(l: &Loaded, git: &Git, base: &str) -> Result<Result<String, String>, String> {
+    let dir = l.cfg.notes.as_deref().ok_or("set `notes`, the folder of release notes, in edition.toml first")?;
+    let base = git.resolve(base).ok_or_else(|| format!("{base} is not a commit here"))?;
+    let range = format!("{base}...HEAD");
+    let added =
+        git.run(&["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", &range, "--", &format!("{dir}/")])?;
+    if let Some(path) = added.split('\0').find(|p| !p.is_empty()) {
+        return Ok(Ok(format!("this change brings {path}")));
+    }
+    let trailers = git.run(&["log", "--format=%(trailers:key=Note,valueonly,unfold)", &format!("{base}..HEAD")])?;
+    let why = |line: &str| {
+        let rest = line.trim().strip_prefix("none")?;
+        // A separator, then a reason: "none" alone, or "nonesuch", says nothing.
+        let reason = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        (reason.len() < rest.len() && !reason.is_empty()).then(|| reason.to_string())
+    };
+    Ok(match trailers.lines().find_map(why) {
+        Some(reason) => Ok(format!("no note: {reason}")),
+        None => Err(format!(
+            "this change brings no new file in {dir}/; add one, or end a commit message with `Note: none, WHY` if nobody would see a difference"
+        )),
+    })
+}
+
 /// What every build on `channel` brought, newest first, as Markdown, from the ledger alone.
 pub fn changelog(entries: &[Entry], channel: &str) -> String {
     let mut parts = Vec::new();
     for e in entries.iter().filter(|e| e.shipped() && e.channel.as_deref() == Some(channel)) {
-        let notes: Vec<(Kind, String)> =
-            e.notes.iter().filter_map(|n| told(n)).map(|(k, _, t)| (k, markdown(t))).collect();
+        let notes: Vec<(Kind, String)> = told_by(e).into_iter().map(|(k, _, t)| (k, markdown(t))).collect();
         let notes: Vec<(Kind, &str)> = notes.iter().map(|(k, t)| (*k, t.as_str())).collect();
         let version = e.version.clone().unwrap_or_default();
         let version = Version::parse(&version).map(|v| v.base().to_string()).unwrap_or(version);

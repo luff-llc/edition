@@ -414,7 +414,8 @@ are three kinds of gate:
     so `git` in a check finds no repository at all.
   - **History.** A check that sets `history = true` gets a private repository beside its
     tree, with a copy of the objects it needs: HEAD at the deployed commit, its ancestors and
-    the tags on them, and nothing else the clone holds. It has no branches, remotes, hooks or configuration of the clone's, and
+    the tags on them, and nothing else the clone holds. The copy is made for each such check
+    and counts against `check_tree.max_total_bytes`. It has no branches, remotes, hooks or configuration of the clone's, and
     goes with the tree. The tags are bound in the plan.
   - **Ownership.** One lock, `<that>/.lock`, is held while a tree's directory is created
     and while stale ones are swept. The directory is made with `mkdir`, which fails if
@@ -472,14 +473,28 @@ entry of a build keeps the notes it told its channel, text included, and a note 
 channel when no entry for it has the note. So nothing is moved or deleted to make a build, a
 failed build loses no notes, a channel that skips builds still gets all of them, and neither
 that nor `edition changelog` needs an old commit in the clone. The plan shows the text and
-binds it. Once a channel was told about a file, other words in that file are refused there;
-a new change is a new file, a fix that is landed again included.
+binds it.
+
+A file is one change, known by its name. A channel that was told about it is not told again:
+not when the file is reworded, when a fix is taken out and landed again, or when the store
+cut the text ("And 3 more.") or rejected the build. Renaming the file tells it again.
+`edition notes` refuses other words in a file its channel was told about; a deploy only
+points them out, because a tag cannot be edited. A feature that is out and then renamed
+counts as a new one, so it needs a plan for the version it is in.
 
 A feature names its plan: a Concordance `item`, which the release for the build's version
 must carry, or a `version`. In any other version's build it is refused, unless another
 channel already got it in that version or an earlier one. `edition notes <channel>` applies
 the same rules to HEAD, for a pull request. The gate reads what the note says: a feature
-called a fix, or a change with no note, is for the reviewer of the pull request to catch.
+called a fix is for the reviewer of the pull request to catch.
+
+Fixes and small improvements go out as patches. A build of a plain `X.Y.0` is refused while
+no feature in the folder is planned for it. The version may go down between builds (test
+builds of 1.4.0, then 1.3.2 with fixes for everyone): the build number still goes up, and
+the 1.3.2 build is refused if a 1.4.0 feature is still in it.
+
+`edition noted <base>` is the check for a pull request: it fails unless the change adds a
+note, or a commit in it ends with `Note: none, WHY`.
 
 `{notes}` is text a contributor wrote, so it goes only in `env`, never in a command's
 arguments, where a remote shell could run it.

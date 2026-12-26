@@ -481,7 +481,7 @@ impl Materialised {
     /// configuration, hooks, branches or remotes, and HEAD at `commit` and the given
     /// tags. What the check writes there goes with the tree. Call it after `verify`: it adds
     /// the `.git` file that points at the repository.
-    pub fn add_history(&self, git: &Git, commit: &str, tags: &str) -> Result<(), String> {
+    pub fn add_history(&self, git: &Git, commit: &str, tags: &str, limits: &Limits) -> Result<(), String> {
         let path = |p: &str| -> Result<PathBuf, String> {
             let p = git.run(&["rev-parse", "--path-format=absolute", "--git-path", p])?;
             std::fs::canonicalize(&p).map_err(|e| format!("{p}: {e}"))
@@ -502,8 +502,18 @@ impl Materialised {
         let mut clone = git.clone();
         clone.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
         let tips: String = tags.lines().filter_map(|l| Some(format!("{}\n", l.split_once(' ')?.0))).collect();
+        let revs = format!("{commit}\n{tips}");
+        let size = clone.run_input(&["rev-list", "--objects", "--disk-usage", "--stdin"], &revs)?;
+        if size.parse::<u64>().map_err(|_| format!("unexpected size of the history: {size:?}"))?
+            > limits.max_total_bytes
+        {
+            return Err(format!(
+                "the history takes {size} bytes, over the {} allowed (check_tree.max_total_bytes)",
+                limits.max_total_bytes
+            ));
+        }
         let pack = store.join("objects/pack/pack").display().to_string();
-        clone.run_input(&["pack-objects", "-q", "--revs", &pack], &format!("{commit}\n{tips}"))?;
+        clone.run_input(&["pack-objects", "-q", "--revs", &pack], &revs)?;
         // A shallow clone's history ends where the clone's does.
         if let Ok(shallow) = path("shallow") {
             write("shallow", &std::fs::read_to_string(&shallow).map_err(|e| e.to_string())?)?;

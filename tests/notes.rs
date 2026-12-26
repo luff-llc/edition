@@ -42,7 +42,7 @@ impl App {
     }
 }
 
-/// An app at `1.3.0` on main (no suffix) with an iOS and an Android test channel.
+/// An app at `1.3.1` on main (no suffix) with an iOS and an Android test channel.
 fn app(name: &str, extra: &str) -> App {
     let root = tmp(&format!("{name}-out"));
     let channel = |name: &str, kind: &str, platform: &str| {
@@ -57,7 +57,7 @@ fn app(name: &str, extra: &str) -> App {
         channel("ios-friends", "testflight", "ios"),
         channel("play-internal", "play-testing", "android"),
     );
-    let (_r, work) = project(name, &cfg, "1.3.0");
+    let (_r, work) = project(name, &cfg, "1.3.1");
     executable(&work, "scripts/upload.sh", UPLOAD_SH);
     let app = App { root, work };
     app.push("Upload script");
@@ -76,13 +76,20 @@ fn feature(text: &str, plan: &str) -> String {
 fn each_channel_gets_the_notes_its_readers_have_not_seen() {
     let a = app("notes-new", "");
     a.note("search", &fix("Search keeps your place."));
-    a.note("speed", &feature("Listen faster.", "version = \"1.3.0\""));
+    a.note("speed", &feature("Listen faster.", "version = \"1.3.1\""));
+    a.note("sleep", "kind = \"better\"\nnote = \"The timer fades out.\"\n");
     a.note("widget", "kind = \"fix\"\nnote = \"The widget fits.\"\nplatforms = [\"android\"]\n");
     a.push("Three changes");
     let preview = edition(&a.work, &["notes", "ios-internal"]);
-    assert_eq!(preview.stdout.trim(), "New\n• Listen faster.\n\nFixed\n• Search keeps your place.");
+    assert_eq!(
+        preview.stdout.trim(),
+        "New\n• Listen faster.\n\nBetter\n• The timer fades out.\n\nFixed\n• Search keeps your place."
+    );
     assert_eq!(a.deploy("ios-internal").code, 0);
-    assert_eq!(a.last(), "build 79\nNew\n• Listen faster.\n\nFixed\n• Search keeps your place.");
+    assert_eq!(
+        a.last(),
+        "build 79\nNew\n• Listen faster.\n\nBetter\n• The timer fades out.\n\nFixed\n• Search keeps your place."
+    );
 
     a.note("covers", &fix("Covers load again."));
     a.push("One more");
@@ -90,13 +97,13 @@ fn each_channel_gets_the_notes_its_readers_have_not_seen() {
     assert_eq!(a.last(), "build 80\nFixed\n• Covers load again.");
     // Friends skipped the first build, so theirs brings everything; it is the same build.
     assert_eq!(a.deploy("ios-friends").code, 0);
-    assert_eq!(a.last(), "build 80\nNew\n• Listen faster.\n\nFixed\n• Covers load again.\n• Search keeps your place.");
+    assert_eq!(a.last(), "build 80\nNew\n• Listen faster.\n\nBetter\n• The timer fades out.\n\nFixed\n• Covers load again.\n• Search keeps your place.");
     assert_eq!(a.deploy("play-internal").code, 0);
     assert!(a.last().starts_with("build 1\n") && a.last().contains("• The widget fits."), "{}", a.last());
 
     let log = edition(&a.work, &["changelog", "ios-internal"]).stdout;
-    let (new, old) = log.split_once("## 1.3.0 (79)").expect("two builds, newest first");
-    assert!(new.starts_with("## 1.3.0 (80), ") && new.contains("- Covers load again."), "{log}");
+    let (new, old) = log.split_once("## 1.3.1 (79)").expect("two builds, newest first");
+    assert!(new.starts_with("## 1.3.1 (80), ") && new.contains("- Covers load again."), "{log}");
     assert!(old.contains("- Search keeps your place.") && !old.contains("Covers") && !log.contains("widget"), "{log}");
     assert!(ledger_text(&a.work).contains("fix covers: Covers load again."));
 
@@ -193,7 +200,7 @@ fn a_number_taken_while_the_plan_is_made_stops_the_build() {
     executable(
         &bins,
         "concordance",
-        "#!/bin/sh\nhere=\"$(dirname \"$0\")\"\nif [ -e \"$here/now\" ]; then rm \"$here/now\"; git --git-dir=\"$here/theirs.git\" push -q \"$(cat \"$here/url\")\" edition/ledger; fi\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.0\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]}]}' > \"$out\"\n",
+        "#!/bin/sh\nhere=\"$(dirname \"$0\")\"\nif [ -e \"$here/now\" ]; then rm \"$here/now\"; git --git-dir=\"$here/theirs.git\" push -q \"$(cat \"$here/url\")\" edition/ledger; fi\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.1\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]}]}' > \"$out\"\n",
     );
     let bin = bins.join("concordance");
     let a = app("claim-late", &format!("\n[concordance]\ncatalog = \"spec\"\nbin = \"{}\"\n", bin.display()));
@@ -261,7 +268,7 @@ fn a_feature_ships_only_in_the_version_it_is_planned_for() {
     a.note("search", &fix("Search keeps your place."));
     a.note("video", &feature("Video books.", "version = \"1.4.0\""));
     a.push("A fix and a big feature");
-    let why = "changes/video.toml: \"Video books.\" is planned for 1.4.0, and this build is 1.3.0";
+    let why = "changes/video.toml: \"Video books.\" is planned for 1.4.0, and this build is 1.3.1";
     a.refused(&["deploy", "ios-internal", "main"], why);
     a.refused(&["notes", "ios-internal"], why);
     set_version(&a.work, "1.4.0");
@@ -284,12 +291,124 @@ fn a_feature_ships_only_in_the_version_it_is_planned_for() {
 }
 
 #[test]
+fn a_fixes_build_may_follow_test_builds_of_the_next_version() {
+    let a = app("version-down", "");
+    a.note("video", &feature("Video books.", "version = \"1.4.0\""));
+    set_version(&a.work, "1.4.0");
+    a.push("1.4.0 for testers");
+    assert_eq!(a.deploy("ios-internal").code, 0);
+
+    // The version goes back for fixes. With the feature still in it, the build is refused,
+    // on the channel that was told about it too.
+    a.note("search", &fix("Search keeps your place."));
+    set_version(&a.work, "1.3.2");
+    a.push("1.3.2, with the feature still in");
+    let why = "changes/video.toml: \"Video books.\" is planned for 1.4.0, and this build is 1.3.2";
+    a.refused(&["deploy", "ios-internal", "main"], why);
+    a.refused(&["deploy", "ios-friends", "main"], why);
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    a.push("1.3.2, fixes only");
+    for channel in ["ios-internal", "ios-friends"] {
+        assert_eq!(a.deploy(channel).code, 0);
+        assert_eq!(a.last(), "build 80\nFixed\n• Search keeps your place.");
+    }
+    let v = edition(&a.work, &["verify", "--online"]);
+    assert_eq!(v.code, 0, "{}", v.all());
+}
+
+#[test]
+fn a_new_minor_version_waits_for_its_feature() {
+    let a = app("version-opens", "");
+    a.note("search", &fix("Search keeps your place."));
+    a.note("later", &feature("Later.", "version = \"1.5.0\"\nplatforms = [\"android\"]"));
+    set_version(&a.work, "1.4.0");
+    a.push("1.4.0 with a fix");
+    let why = "1.4.0 opens a new version, and no feature in changes/ is planned for it";
+    a.refused(&["deploy", "ios-internal", "main"], why);
+    a.refused(&["notes", "ios-internal"], why);
+    // The version is shared, so a feature on one platform opens it for all.
+    a.note("video", &feature("Video books.", "version = \"1.4.0\"\nplatforms = [\"android\"]"));
+    std::fs::remove_file(a.work.join("changes/later.toml")).expect("rm");
+    a.push("Its feature");
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    assert_eq!(a.last(), "build 79\nFixed\n• Search keeps your place.");
+    // The next build of 1.4.0 brings a fix alone.
+    a.note("covers", &fix("Covers load again."));
+    a.push("A fix");
+    assert_eq!(a.deploy("ios-internal").code, 0);
+}
+
+#[test]
+fn a_change_brings_a_note_or_says_why_not() {
+    let a = app("noted", "");
+    let missing = "this change brings no new file in changes/";
+    let base = git(&a.work, &["rev-parse", "HEAD"]);
+    let commit = |msg: &str| git(&a.work, &["commit", "-q", "--allow-empty", "-m", msg]);
+    commit("Tidy up");
+    a.refused(&["noted", &base], missing);
+    commit("Tidy up\n\nNote: none");
+    commit("Tidy up\n\nNote: nonesuch thing");
+    a.refused(&["noted", &base], missing);
+    commit("Tidy up\n\nNote: none \u{2014} only names in the code changed\nReviewed-by: x");
+    let out = edition(&a.work, &["noted", &base]);
+    assert_eq!((out.code, out.stdout.trim()), (0, "no note: only names in the code changed"), "{}", out.all());
+
+    let base = git(&a.work, &["rev-parse", "HEAD"]);
+    a.note("search", &fix("Search keeps your place."));
+    commit_all(&a.work, "Search");
+    assert_eq!(edition(&a.work, &["noted", &base]).stdout.trim(), "this change brings changes/search.toml");
+    // Editing a note that was there is not a new one.
+    let base = git(&a.work, &["rev-parse", "HEAD"]);
+    a.note("search", &fix("Search holds your place."));
+    commit_all(&a.work, "Reword");
+    a.refused(&["noted", &base], missing);
+}
+
+#[test]
+fn versions_are_compared_as_numbers() {
+    let a = app("feature-order", "");
+    a.note("video", &feature("Video books.", "version = \"1.9.0\""));
+    set_version(&a.work, "1.9.0");
+    a.push("1.9.0");
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    // The words of a feature that is out may be polished for the channels still to come.
+    a.note("video", &feature("Watch video books.", "version = \"1.9.0\""));
+    set_version(&a.work, "1.10.1");
+    a.push("1.10.1");
+    assert_eq!(a.deploy("ios-friends").code, 0);
+    assert_eq!(a.last(), "build 80\nNew\n• Watch video books.");
+}
+
+#[test]
+fn a_ledger_line_that_is_no_note_stops_nothing() {
+    use edition::{git::Git, ledger::Entry, ledger_store::Store};
+    let a = app("notes-odd", "");
+    a.note("search", &fix("Search keeps your place."));
+    a.push("A fix");
+    let url = a.work.parent().expect("root").join("origin.git").display().to_string();
+    let odd = Entry {
+        id: "odd".into(),
+        action: "deploy".into(),
+        result: "ok".into(),
+        channel: Some("ios-internal".into()),
+        notes: vec!["something else".into()],
+        ..Default::default()
+    };
+    Store::new(&Git::new(&a.work), "edition/ledger").append(&url, &url, &odd).expect("append");
+    for args in [["notes", "ios-internal"], ["changelog", "ios-internal"]] {
+        let out = edition(&a.work, &args);
+        assert!(out.code == 0 && out.stderr.contains("\"something else\" is not a note; left out"), "{}", out.all());
+    }
+    assert_eq!(a.deploy("ios-internal").code, 0);
+}
+
+#[test]
 fn concordance_says_which_version_a_feature_is_planned_for() {
     let bins = tmp("feature-item-bin");
     executable(
         &bins,
         "concordance",
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.0\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]},{\"id\":\"1.4.0\",\"state\":\"idea\",\"carries\":[{\"id\":\"player.video\"}]}]}' > \"$out\"\n",
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.1\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]},{\"id\":\"1.4.0\",\"state\":\"idea\",\"carries\":[{\"id\":\"player.video\"}]}]}' > \"$out\"\n",
     );
     let bin = bins.join("concordance");
     let a = app("feature-item", &format!("\n[concordance]\ncatalog = \"spec\"\nbin = \"{}\"\n", bin.display()));
@@ -313,12 +432,13 @@ fn a_note_has_one_shape() {
         ("lines", fix("a\\nb"), "one line of text"),
         ("block", "kind = \"fix\"\nnote = \"\"\"\na\nb\"\"\"\n".into(), "one line of text"),
         ("separator", fix("a\u{2028}New"), "no invisible characters"),
+        ("secret", fix("See https://me:pw@example.com/x"), "a link with a login or a query"),
         ("reordered", fix("a\u{202e}b"), "no invisible characters"),
         ("big", format!("{}# {}\n", fix("x"), "y".repeat(4096)), "is over 4096 bytes"),
         ("long", fix(&"é".repeat(301)), "over 300 characters"),
-        ("planned-fix", format!("{}version = \"1.3.0\"\n", fix("x")), "takes no `item` or `version`"),
+        ("planned-fix", format!("{}version = \"1.3.1\"\n", fix("x")), "takes no `item` or `version`"),
         ("unplanned", feature("x", ""), "names its plan with one of"),
-        ("both", feature("x", "item = \"a\"\nversion = \"1.3.0\""), "names its plan with one of"),
+        ("both", feature("x", "item = \"a\"\nversion = \"1.3.1\""), "names its plan with one of"),
         ("no-catalog", feature("x", "item = \"a\""), "needs [concordance]"),
         ("platform", format!("{}platforms = [\"tv\"]\n", fix("x")), "names tv, which is not in [platforms]"),
         ("Upper", fix("x"), "is not a note"),
@@ -332,6 +452,14 @@ fn a_note_has_one_shape() {
         assert!(v.code == 1 && v.stdout.contains(&format!("ERROR changes/{name}.toml")), "{}", v.stdout);
         std::fs::remove_file(a.work.join(format!("changes/{name}.toml"))).expect("rm");
     }
+    // Each file is judged by its own text, whatever the size of the one before it.
+    a.note("big", &format!("{}# {}\n", fix("x"), "y".repeat(20_000)));
+    a.note("next", "kind = \"chore\"\nnote = \"x\"\n");
+    a.push("A big one first");
+    a.refused(&["notes", "ios-internal"], "changes/next.toml: TOML parse error");
+    a.refused(&["notes", "ios-internal"], "changes/big.toml is over 4096 bytes");
+    std::fs::remove_file(a.work.join("changes/big.toml")).expect("rm");
+    std::fs::remove_file(a.work.join("changes/next.toml")).expect("rm");
     write(&a.work, "changes/README.md", "x");
     a.push("Not a note");
     a.refused(&["notes", "ios-internal"], "changes/README.md is not a note");
@@ -370,12 +498,17 @@ fn what_a_channel_was_told_comes_from_the_ledger_alone() {
     assert_eq!(edition(&shallow, &["notes", "ios-internal"]).stdout.trim(), "Fixed\n• Covers load again.");
     assert!(!edition(&shallow, &["notes", "ios-internal"]).all().contains(&first[..10]));
 
-    // A spent file cannot carry a new change, and its other channels keep it.
-    a.note("search", &fix("Search is fast."));
-    a.push("Reuse the file");
-    a.refused(&["deploy", "ios-internal", "main"], "was already told \"fix search: Search keeps");
-    assert_eq!(edition(&a.work, &["notes", "play-internal"]).code, 0);
-    a.note("search", &fix("Search keeps *your* <b>place</b>."));
+    // Other words in a file that is out are refused while a pull request can change that.
+    // A build of such a commit goes ahead, says so, and does not tell the channel twice.
+    a.note("search", &fix("Search holds your place."));
+    a.push("Reword");
+    a.refused(&["notes", "ios-internal"], "was already told \"Search keeps");
+    let dry = edition(&a.work, &["deploy", "ios-internal", "main"]);
+    assert!(dry.stdout.contains("will not be told the new words; rename the file"), "{}", dry.all());
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    assert_eq!(a.last(), "build 80\nFixed\n• Covers load again.");
+    // A channel that was not told gets the words as they are now.
+    assert!(edition(&a.work, &["notes", "play-internal"]).stdout.contains("Search holds your place."));
 
     // A note opened to another platform later is new there.
     a.note("tv", "kind = \"fix\"\nnote = \"Android only.\"\n");
@@ -400,6 +533,8 @@ fn a_platform_that_was_renamed_does_not_spoil_the_notes_that_are_out() {
         let out = edition(&a.work, &["notes", channel]);
         assert_eq!((out.code, out.stdout.trim()), (0, "No changes to note in this build."), "{}", out.all());
     }
+    let v = edition(&a.work, &["verify"]);
+    assert!(v.stdout.contains("1 release note(s) on main are well formed"), "{}", v.stdout);
 }
 
 #[test]
@@ -426,6 +561,8 @@ fn notes_fit_the_store() {
 #[test]
 fn main_may_carry_a_plain_version_when_the_app_says_so() {
     let a = app("plain-main", "");
+    set_version(&a.work, "1.3.0");
+    a.push("1.3.0");
     let v = edition(&a.work, &["verify", "--online"]);
     assert!(v.code == 0 && v.stdout.contains("origin/main builds as 1.3.0"), "{}", v.stdout);
     let cut = edition(&a.work, &["cut", "1.3"]);

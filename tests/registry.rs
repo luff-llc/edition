@@ -442,6 +442,22 @@ fn a_check_with_history_sees_its_commits_and_tags_and_nothing_else() {
 }
 
 #[test]
+fn the_history_a_check_gets_is_within_the_limits() {
+    let p = registry("tree-history-size", "", "[check_tree]\nmax_total_bytes = 20000\n", &|work| {
+        let cfg = std::fs::read_to_string(work.join("edition.toml")).expect("config");
+        write(work, "edition.toml", &cfg.replace("[checks.which]\n", "[checks.which]\nhistory = true\n"));
+        // Big once, gone from the tree, still in the history; hashes do not compress away.
+        let noise: String = (0..2000).map(|i| edition::util::sha256_hex(&[i as u8, (i >> 8) as u8])).collect();
+        write(work, "noise.txt", &noise);
+        commit_all(work, "Noise");
+        std::fs::remove_file(work.join("noise.txt")).expect("rm");
+    });
+    let (_, ran) = dry_then_apply(&p, &["deploy", "npm", "v0.6.0"], &|_| {});
+    assert!(ran.code != 0 && ran.stderr.contains("the history takes"), "{}", ran.all());
+    assert!(deployed(&p).is_empty() && p.check_entries().is_empty());
+}
+
+#[test]
 fn paths_that_collide_on_this_file_system_are_refused() {
     for (i, (a, b)) in [("A.txt", "a.txt"), ("\u{e9}.txt", "e\u{301}.txt")].iter().enumerate() {
         let p = plain(&format!("tree-collide-{i}"));
