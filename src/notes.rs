@@ -389,6 +389,10 @@ pub fn bundle(
     if here().any(|e| e.commit == commit) {
         return Ok(Bundle { new, refused, reworded });
     }
+    // The version of an entry that shipped under a final tag.
+    let final_tag = |e: &Entry| {
+        crate::policy::classify_tag(&l.final_tag, &l.pre_tag, &e.ref_).filter(|(_, pre)| pre.is_none()).map(|(v, _)| v)
+    };
     // A new X.Y is there for a feature. Every build of X.Y.0 needs one planned for it, and so
     // does a later patch when these readers had no build of that X.Y before it: neither leaving
     // out X.Y.0 nor giving it to testers alone is a way around. A first release has nothing
@@ -397,18 +401,17 @@ pub fn bundle(
         let had = shipped().filter(|e| among(e)).filter_map(named_release).chain(before_edition.clone());
         had.into_iter().any(|v| v < *b && fits(&v))
     };
+    // A candidate opens it for the channels that take candidates, not for the store.
+    let counts = |e: &Entry| reached(e) && (!prod || ch.is_some_and(|c| c.allow_prerelease) || final_tag(e).is_some());
     let new_line = |b: &Version| {
-        earlier(b, &same_platform, &|_| true) && (b.patch == 0 || !earlier(b, &reached, &|v| v.line() == b.line()))
+        earlier(b, &same_platform, &|_| true) && (b.patch == 0 || !earlier(b, &counts, &|v| v.line() == b.line()))
     };
     // A tag cannot be edited, so one that is put back is not held: what these readers had, or
     // on a prod channel a release older than a final one it had or people had before the ledger.
-    let final_here = |e: &Entry| {
-        crate::policy::classify_tag(&l.final_tag, &l.pre_tag, &e.ref_).filter(|(_, pre)| pre.is_none()).map(|(v, _)| v)
-    };
     let put_back = |b: &Version| {
         shipped().any(|e| e.commit == commit && reached(e))
             || (prod
-                && (here().filter_map(final_here).any(|v| v > *b) || before_edition.as_ref().is_some_and(|v| v >= b)))
+                && (here().filter_map(final_tag).any(|v| v > *b) || before_edition.as_ref().is_some_and(|v| v >= b)))
     };
     let named = base(version).ok().filter(|_| !unnamed(version));
     let opens = named.as_ref().is_some_and(|b| new_line(b) && !put_back(b));
@@ -478,14 +481,16 @@ pub fn bundle(
             ));
         }
         // Fixes go out as patches; the next minor version waits for what it is for. A feature
-        // that people had in an earlier X.Y is not it, whatever its plan says now.
+        // that people had in an earlier X.Y is not it, whatever its plan says now. Testers get
+        // main, whose version all platforms share, so there a feature of any platform will do;
+        // what everyone gets needs one of its own.
         let had_before = |name: &str| {
             let told = out.get(name).into_iter().flatten();
-            told.filter(|(e, kind, _)| *kind == Kind::Feature && as_public(e))
+            told.filter(|(e, kind, _)| *kind == Kind::Feature && if prod { reached(e) } else { as_public(e) })
                 .filter_map(|(e, _, _)| release(e))
                 .any(|v| v < build && v.line() != build.line())
         };
-        if opens && !features.iter().any(|(name, n)| opening(n) && !had_before(name)) {
+        if opens && !features.iter().any(|(name, n)| opening(n) && (!prod || n.is_for(platform)) && !had_before(name)) {
             let before = if build.patch == 0 {
                 String::new()
             } else {

@@ -386,12 +386,22 @@ fn leaving_out_the_first_build_of_a_version_is_no_way_around() {
         a.refused(&["deploy", "store", &format!("v{v}")], &format!("{v} opens a new version"));
     }
     a.note("video", &feature("Video books.", "version = \"1.4.2\""));
+    // A candidate that reviewers had with its feature is not the version being out.
+    release(&a, "1.4.2-rc.1");
+    assert_eq!(apply(&a.work, &["deploy", "review", "v1.4.2-rc.1"]).code, 0);
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    release(&a, "1.4.4");
+    a.refused(&["deploy", "store", "v1.4.4"], "1.4.4 opens a new version");
+    assert_eq!(edition(&a.work, &["deploy", "review", "v1.4.4"]).code, 0);
+    a.note("video", &feature("Video books.", "version = \"1.4.2\""));
     release(&a, "1.4.2");
     assert_eq!(apply(&a.work, &["deploy", "store", "v1.4.2"]).code, 0);
     // Its patches bring what they bring.
     std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
     release(&a, "1.4.3");
     assert_eq!(apply(&a.work, &["deploy", "store", "v1.4.3"]).code, 0);
+    release(&a, "2.0.1");
+    a.refused(&["deploy", "store", "v2.0.1"], "2.0.1 opens a new version");
 }
 
 #[test]
@@ -425,6 +435,16 @@ fn testers_having_a_version_does_not_open_it_for_everyone() {
     std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
     release(&a, "1.4.3");
     goes("app-store", "v1.4.3");
+    // Android's feature is no reason for a new version on iOS, except for testers, who get main.
+    a.note("widget", &feature("A widget.", "version = \"1.5.0\"\nplatforms = [\"android\"]"));
+    release(&a, "1.5.0");
+    a.refused(&["deploy", "app-store", "v1.5.0"], "1.5.0 opens a new version");
+    goes("ios-internal", "main");
+    goes("play", "v1.5.0");
+    // When it comes to iOS it is new there, though Android had it.
+    a.note("widget", &feature("A widget.", "version = \"1.6.0\""));
+    release(&a, "1.6.0");
+    goes("app-store", "v1.6.0");
 }
 
 #[test]
@@ -585,6 +605,19 @@ fn main_under_its_suffix_opens_nothing_yet() {
     write(&work, "edition.toml", &pin);
     let out = edition(&work, &["deploy", "store-review", "v0.8.0"]);
     assert!(out.code == 1 && out.stderr.contains("0.8.0 opens a new version"), "{}", out.all());
+    // Nor is there a way to a prod channel for the version under its suffix itself.
+    git(&work, &["tag", "-a", "v0.9.0-dev", "-m", "Under its suffix"]);
+    git(&work, &["push", "-q", "origin", "v0.9.0-dev"]);
+    let out = edition(&work, &["deploy", "store-review", "v0.9.0-dev"]);
+    assert!(out.code == 1 && out.stderr.contains("prod takes only a release tag"), "{}", out.all());
+    write(&work, "edition.toml", &cfg);
+    set_version(&work, "0.9.0-dev");
+    commit_all(&work, "Next again");
+    git(&work, &["push", "-q", "origin", "main"]);
+    git(&work, &["tag", "-f", "-a", "v0.9.0-dev", "-m", "Under its suffix"]);
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+    let out = edition(&work, &["promote", "staging-home", "store-review"]);
+    assert!(out.code == 1 && out.stderr.contains("carries no release tag"), "{}", out.all());
     // The check of a pull request does not ask main for the feature of a version it only heads for.
     let out = edition(&work, &["notes"]);
     assert_eq!(out.code, 0, "{}", out.all());

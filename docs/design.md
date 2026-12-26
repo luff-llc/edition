@@ -494,17 +494,22 @@ Fixes and small improvements go out as patches of a version that is out. Every b
 `X.Y.0`, a candidate included, is refused unless its folder has a feature planned for it that
 people did not have in an earlier `X.Y`. So is a later `X.Y.Z` when its readers had no build of
 `X.Y` before it: none on a channel of the same platform and at least as public. Testers
-having had 1.4.0 does not open 1.4 in the store. Such a patch may bring a feature planned for
+having had 1.4.0 does not open 1.4 in the store, nor does a candidate, except on a channel
+that takes candidates. Such a patch may bring a feature planned for
 any `X.Y` version up to its own, so 1.4.1 can carry what 1.4.0 was for. Not held are:
 
 - a first release: nothing lower is on the ledger for its platform, nor in `[lines] released`,
-  the latest version people had before Edition kept the ledger;
+  the latest version people had before Edition kept the ledger. That key counts for every
+  platform, so with it the first build of a new platform is not a first release;
 - `main` under its development suffix;
 - a commit that a channel of its platform at least as public already had;
 - on a prod channel, a release older than a final one it has had, or no newer than `released`.
   This lasts: once 2.0.0 is out there, a new 1.9.0 is not held.
 
-Every prod channel counts as equally public, one for reviewers included.
+Every prod channel counts as equally public, one for reviewers included. On a prod channel the
+feature must be for its platform and new there. A staging channel takes main, whose version all
+platforms share, so there a feature for another platform is enough: testers are not left
+without builds.
 
 If Concordance cannot be read, a patch goes ahead when all its features are out on a channel
 of its platform at least as public.
