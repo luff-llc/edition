@@ -31,7 +31,8 @@ USAGE
                                          an equivalent passing result answers it
   edition reuse key -- COMMAND [ARGS...] print the result key and what it is made of
   edition reuse show <key>               print a result and every request it answered
-  edition notes <channel>                what the next build of HEAD brings to a channel (exit 1
+  edition notes [<channel>]              what the next build of HEAD brings to a channel, or to
+                                         each: run that on a pull request (exit 1
                                          when its notes or a feature's plan would refuse it)
   edition noted <base>                   whether the change since <base> brings a note, or its
                                          last commit says `Note: none, WHY` (exit 1 if not)
@@ -263,7 +264,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         "bump" => commands::bump(&ctx, need(p, 1, "version")?),
         "noted" => commands::noted(&ctx, need(p, 1, "base (the branch the pull request goes to)")?),
         "record" => commands::record_uploads(&ctx),
-        "notes" => commands::notes(&ctx, need(p, 1, "channel")?),
+        "notes" => commands::notes(&ctx, p.get(1).map(String::as_str)),
         "changelog" => commands::changelog(&ctx, need(p, 1, "channel")?),
         "cut" => commands::cut(&ctx, need(p, 1, "line (X.Y)")?),
         "rc" => commands::rc(&ctx, need(p, 1, "version")?),

@@ -43,6 +43,13 @@ pub fn release_id(l: &Loaded, version: &str) -> Option<String> {
     crate::version::Template::parse(&c.release).ok()?.render(&[("version", version)]).ok()
 }
 
+/// The version a release id stands for: what [`release_id`] makes, read back.
+pub fn release_version(l: &Loaded, id: &str) -> Option<crate::version::Version> {
+    use crate::version::{Template, Version};
+    let t = Template::parse(&l.cfg.concordance.as_ref()?.release).ok()?;
+    Version::parse(Template::get(&t.matches(id)?, "version")?).ok()
+}
+
 /// Runs `concordance track <catalog> --format json` into a temporary file and parses it.
 pub fn releases(l: &Loaded) -> Result<Vec<Release>, String> {
     let c = l.cfg.concordance.as_ref().ok_or("no [concordance] table")?;

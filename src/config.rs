@@ -75,11 +75,14 @@ pub struct Lines {
     pub dev_suffix: String,
     #[serde(default = "d_hotfix")]
     pub hotfix_branch: String,
+    /// The latest version people had before Edition kept the ledger, so that the next X.Y.0
+    /// is not taken for a first release.
+    pub released: Option<String>,
 }
 
 impl Default for Lines {
     fn default() -> Self {
-        Lines { branch: d_line_branch(), dev_suffix: d_dev_suffix(), hotfix_branch: d_hotfix() }
+        Lines { branch: d_line_branch(), dev_suffix: d_dev_suffix(), hotfix_branch: d_hotfix(), released: None }
     }
 }
 
@@ -906,6 +909,11 @@ impl Loaded {
             && crate::version::Version::parse(&format!("0.0.0-{}", c.lines.dev_suffix)).is_err()
         {
             errs.push(format!("lines.dev_suffix `{}` cannot be part of a version", c.lines.dev_suffix));
+        }
+        if let Some(v) = c.lines.released.as_deref() {
+            if !crate::version::Version::parse(v).is_ok_and(|v| v.is_final()) {
+                errs.push(format!("lines.released is a release version such as 1.2.1, not `{v}`"));
+            }
         }
         for vf in &c.version_files {
             if !inside(&vf.path) {
