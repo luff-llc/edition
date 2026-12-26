@@ -215,8 +215,8 @@ deploy_script = ""   # per machine: EDITION_VAR_DEPLOY_SCRIPT (printed by name o
 public = true        # pushes are scanned for internal notes first
 ```
 
-A running service on the staging or prod tier (any kind but a registry, a review kind or a
-store) has one owner at a time, and its channel says how that is enforced:
+A running service on the staging or prod tier (kind `home`, `service` or
+`device`) has one owner at a time, and its channel says how that is enforced:
 `owner = { run = [...], pass = [...] }` puts the deploy inside an owner check. Edition runs
 `run` followed by the channel's own `run`, so the check must run the rest of its arguments
 and must refuse, running nothing, unless the caller owns the target. `{target_host}` is the

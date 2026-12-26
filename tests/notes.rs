@@ -1012,6 +1012,10 @@ fn configurations_that_cannot_work_are_refused() {
             format!("{base}notes = \"n\"\n{}", registry.replace("[\"true\"]", "[\"ssh\", \"{notes}\"]")),
             "it goes in `env`, never in a command",
         ),
+        (
+            format!("{base}notes = \"n\"\n{}", registry.replace("\"registry\"", "\"play\"")),
+            "channel r: no kind `play`; it is one of home, service, device, testflight, play-testing,",
+        ),
         (format!("{base}notes = \"../x\"\n"), "inside the repository"),
         (format!("{base}[lines]\nreleased = \"1.2\"\n"), "lines.released is a release version"),
         (format!("{base}[lines]\ndev_suffix = \"a b\"\n"), "cannot be part of a version"),

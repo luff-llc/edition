@@ -146,6 +146,8 @@ or differing files still fail. Release, push and deployment rules stay unchanged
 A **channel** is a named place a build can go: a staging server, a production server,
 TestFlight's internal group, a Play track, an app store. Each declares a tier, a kind,
 a target, the platform it ships, the checks it needs, and the command that performs it.
+The kind is one Edition knows (`CHANNEL_KINDS` in `src/config.rs`): the owner, candidates and
+the length of notes depend on it, so any other is refused with the list.
 
 | Tier | Accepts | Approval | Ledger |
 | --- | --- | --- | --- |

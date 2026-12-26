@@ -769,6 +769,10 @@ pub const OWNER_PASS_SUFFIXES: &[&str] =
     &["_SESSION", "_SESSION_ID", "_THREAD_ID", "_CONVERSATION_ID", "_HARNESS", "_HOST", "_PANE", "SSH_TTY"];
 /// Stores take a submission and keep every one; they are not a service one owner changes.
 pub const STORE_KINDS: &[&str] = &["app-store", "play-production"];
+/// What keeps running where it is put: a server, or a machine at hand.
+pub const SERVICE_KINDS: &[&str] = &["home", "service", "device"];
+/// Every channel kind. The rules for owners, candidates and the length of notes follow from it.
+pub const CHANNEL_KINDS: [&[&str]; 4] = [SERVICE_KINDS, REVIEW_KINDS, STORE_KINDS, REGISTRY_KINDS];
 
 /// Placeholders a command may use, each as a whole argument or environment value.
 /// Commands get the verified commit, never a ref name that could move.
@@ -1053,10 +1057,14 @@ impl Loaded {
                 errs.push(format!("channel `{name}`: names use lowercase letters, digits and hyphens"));
             }
             check_cmd(&format!("channel {name} run"), &ch.run, &ch.env, &mut errs);
-            let exclusive = ch.tier != Tier::Dev
-                && !ch.is_registry()
-                && !REVIEW_KINDS.contains(&ch.kind.as_str())
-                && !STORE_KINDS.contains(&ch.kind.as_str());
+            if !CHANNEL_KINDS.iter().any(|ks| ks.contains(&ch.kind.as_str())) {
+                errs.push(format!(
+                    "channel {name}: no kind `{}`; it is one of {}",
+                    ch.kind,
+                    CHANNEL_KINDS.concat().join(", ")
+                ));
+            }
+            let exclusive = ch.tier != Tier::Dev && SERVICE_KINDS.contains(&ch.kind.as_str());
             match &ch.owner {
                 None if exclusive => errs.push(format!(
                     "channel {name}: a {} {} has one owner at a time, and `owner` says how that is kept. Add one of these lines under [channels.{name}]:\n      owner = {{ none = \"WHY NOTHING ELSE CAN CHANGE IT\" }}\n      owner = {{ run = [\"OWNER-CHECK\", \"{{target_host}}\", \"--\"] }}   # refuses, or runs the deploy that follows it",
