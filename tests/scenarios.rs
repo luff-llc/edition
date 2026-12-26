@@ -583,10 +583,19 @@ fn concordance_builds_must_match_the_ledger() {
     assert!(need_build.stderr.contains("--build"));
 
     let dry = edition(&work, &["deploy", "testflight-internal", "main", "--build", "42"]);
-    assert!(dry.stdout.contains("log uploaded 0.6.0 --platform ios --build 42"), "{}", dry.stdout);
+    assert!(
+        dry.stdout.contains("build 42 reaches the Concordance catalog with the next `edition bump`"),
+        "{}",
+        dry.stdout
+    );
 
     let ran = apply(&work, &["deploy", "testflight-internal", "main", "--build", "42"]);
     assert_eq!(ran.code, 0, "{}", ran.all());
+    let v = edition(&work, &["verify"]);
+    assert!(v.stdout.contains("1 upload(s) on the ledger are not in the Concordance catalog yet"), "{}", v.stdout);
+    assert!(!v.stdout.contains("the ledger says"), "{}", v.stdout);
+    let tip = git(&work, &["rev-parse", "--short=10", "HEAD"]);
+    write(&work, "spec/app/tracker/log.jsonl", &format!("{{\"key\": \"edition:testflight-internal:{tip}:42\"}}\n"));
     let v = edition(&work, &["verify"]);
     assert!(v.stdout.contains("Concordance 0.6.0 says ios build 41, the ledger says 42"), "{}", v.stdout);
 }
@@ -692,8 +701,14 @@ fn one_version_many_platforms_with_gates_before_production() {
     let ev = events.to_str().expect("utf8");
     let ios = apply_env(&work, &["deploy", "testflight-internal", "main"], &[("EDITION_EVENTS", ev)]);
     assert_eq!(ios.code, 0, "{}", ios.all());
-    let calls = std::fs::read_to_string(bins.join("log-calls.log")).expect("concordance log called");
-    assert!(calls.contains("log uploaded 1.2.0 --platform ios --build 51"), "{calls}");
+    assert!(!bins.join("log-calls.log").exists(), "a deploy leaves the catalog, and so the checkout, alone");
+    let calls = || std::fs::read_to_string(bins.join("log-calls.log")).unwrap_or_default();
+    assert!(edition(&work, &["record"]).stdout.contains("1.2.0 ios build 51"));
+    assert!(calls().is_empty(), "a dry run");
+    assert_eq!(edition(&work, &["record", "--apply"]).code, 0);
+    assert!(calls().contains("log uploaded 1.2.0 --platform ios --build 51"), "{}", calls());
+    assert_eq!(edition(&work, &["bump", "1.2.0", "--apply"]).code, 0);
+    assert_eq!(calls().lines().count(), 2, "the version commit catches up on its own: {}", calls());
     let evs = std::fs::read_to_string(&events).expect("events");
     assert!(evs.contains("\"event\":\"channel-updated\""), "{evs}");
 

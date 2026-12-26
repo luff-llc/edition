@@ -5,6 +5,7 @@
 product = "quill"
 remote = "origin"
 main = "main"
+notes = "changes"            # one file per change; each build tells its channel what is new
 
 # One version for both platforms. Both files must agree, and must match every tag.
 [[version_files]]
@@ -15,8 +16,10 @@ pattern = "{version}"
 path = "android/app/build.gradle.kts"
 pattern = 'versionName = "{version}"'
 
-# Build numbers are per platform: iOS takes `--build`; Android reads Gradle.
+# Build numbers are per platform: Edition counts iOS builds on the ledger, above the last
+# one made without it; Android reads Gradle.
 [platforms.ios]
+build_after = 78
 
 [platforms.android]
 build_file = "android/app/build.gradle.kts"
@@ -56,6 +59,7 @@ target = "TestFlight internal testers"
 platform = "ios"
 checks = ["gate"]
 run = ["scripts/upload-ios.sh", "{commit}", "{build}", "internal"]
+env = { WHAT_TO_TEST = "{notes}" }
 
 [channels.play-internal]
 tier = "staging"

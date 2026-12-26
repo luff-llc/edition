@@ -73,6 +73,8 @@ pub struct Step {
     /// copy is written for this step once the receipt is spent, a relative program is
     /// taken from it, and git cannot find a repository from it.
     pub in_tree: bool,
+    /// For an `in_tree` step: git finds the commit's history (see `checktree`).
+    pub history: bool,
 }
 
 /// The tree a plan's checks run on: bound in the plan hash with where and how it is
@@ -86,6 +88,8 @@ pub struct CheckTree {
     pub limits: crate::checktree::Limits,
     /// The entries, as listed and checked when the plan was made.
     pub listed: crate::checktree::Tree,
+    /// `object ref` lines for the tags a check with history sees.
+    pub history: Option<String>,
 }
 
 /// The `PATH` configured commands get when `edition.toml` does not set `[run] path`.
@@ -145,6 +149,7 @@ impl Step {
             program: PathBuf::new(),
             dest: None,
             in_tree: false,
+            history: false,
         }
     }
 
@@ -191,8 +196,11 @@ impl Step {
         let mut s = format!("  [{}] {}", self.kind.label(), self.what);
         if !self.argv.is_empty() {
             let line = self.shown.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
-            let dir =
-                if self.in_tree { "<check tree>".to_string() } else { shell_quote(&self.cwd.display().to_string()) };
+            let dir = if self.in_tree {
+                format!("<check tree{}>", if self.history { " with git history" } else { "" })
+            } else {
+                shell_quote(&self.cwd.display().to_string())
+            };
             s.push_str(&format!("\n      $ (cd {dir} && {line})"));
             if !self.env.is_empty() {
                 let names: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
@@ -352,6 +360,9 @@ impl Plan {
             t.push_str(&format!("step {} {:?}\n", s.kind.label(), s.what));
             if s.in_tree {
                 t.push_str("  cwd check-tree\n  env GIT_CEILING_DIRECTORIES=<the check tree's parent>\n");
+                if s.history {
+                    t.push_str("  git history\n");
+                }
             } else {
                 t.push_str(&format!("  cwd {:?}\n", s.cwd.display().to_string()));
             }
@@ -717,6 +728,14 @@ pub fn execute(
                 crate::warn!("edition: {why}");
                 stopped = Some(why);
                 break;
+            }
+            if let Some(tags) = ct.history.as_deref().filter(|_| s.history) {
+                if let Err(e) = m.add_history(git, &ct.commit, tags) {
+                    let why = format!("{}: git history was not set up: {e}; nothing further was run", s.what);
+                    crate::warn!("edition: {why}");
+                    stopped = Some(why);
+                    break;
+                }
             }
             let program = if s.program.is_relative() { m.dir.join(&s.program) } else { s.program.clone() };
             let dir = m.dir.clone();

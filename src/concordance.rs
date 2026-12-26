@@ -96,19 +96,7 @@ pub fn inspect(l: &Loaded, version: &str) -> Result<i32, String> {
     let dir = catalog_dir(l).ok_or("no catalog")?;
     let base = crate::version::Version::parse(version)?.base().to_string();
     let id = release_id(l, &base).ok_or("invalid [concordance] release template")?;
-    let path = l.run_path();
-    let program = crate::steps::resolve_program(&l.expand(&c.bin), &l.root, &path)?;
-    let command = || {
-        let mut cmd = Command::new(&program);
-        cmd.current_dir(&l.root).env_clear().env("PATH", &path);
-        for key in crate::steps::BASE_VARS {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        cmd
-    };
-    let release = track::<InspectedRelease>(command(), &dir)?
+    let release = track::<InspectedRelease>(command(l)?, &dir)?
         .into_iter()
         .find(|r| r.id == id)
         .ok_or_else(|| format!("Concordance has no release {id}"))?;
@@ -122,7 +110,7 @@ pub fn inspect(l: &Loaded, version: &str) -> Result<i32, String> {
     }
 
     // Validate checks the whole catalog, so also pass roots supplied for other platforms.
-    let mut validate = command();
+    let mut validate = command(l)?;
     validate.arg("validate").arg(dir).arg("--require-roots");
     for (platform, root) in &c.roots {
         if platform.is_empty() || platform.contains('=') {
@@ -161,34 +149,100 @@ pub fn inspect(l: &Loaded, version: &str) -> Result<i32, String> {
     Ok(i32::from(open != 0))
 }
 
-/// The command that records an uploaded build as a Concordance fact.
-pub fn log_uploaded(
-    l: &Loaded,
-    release: &str,
-    platform: &str,
-    build: &str,
-    commit: &str,
-    key: &str,
-    by: &str,
-) -> Option<Vec<String>> {
-    let c = l.cfg.concordance.as_ref()?;
-    let dir = catalog_dir(l)?;
-    Some(vec![
-        l.expand(&c.bin),
-        "log".into(),
-        "uploaded".into(),
-        release.into(),
-        "--platform".into(),
-        platform.into(),
-        "--build".into(),
-        build.into(),
-        "--commit".into(),
-        commit.into(),
-        "--catalog".into(),
-        dir.display().to_string(),
-        "--key".into(),
-        key.into(),
-        "--by".into(),
-        by.into(),
-    ])
+/// A build on the ledger that the catalog's log does not have.
+#[derive(Clone, Debug)]
+pub struct Upload {
+    pub key: String,
+    /// What to run after the program's name.
+    pub args: Vec<String>,
+    pub what: String,
+}
+
+/// The source key an upload has in the catalog's log.
+pub fn upload_key(e: &crate::ledger::Entry) -> String {
+    format!(
+        "edition:{}:{}:{}",
+        e.channel.as_deref().unwrap_or(""),
+        crate::util::short(&e.commit),
+        e.build.as_deref().unwrap_or("")
+    )
+}
+
+/// The ledger's uploads that `tracker/log.jsonl` does not have, oldest first.
+///
+/// The ledger is where an upload is recorded, when it happens. The catalog is a file in a
+/// checkout, so writing to it then would leave a change nobody asked for; it catches up in
+/// a commit someone is making anyway (`edition bump`, or `edition record`).
+pub fn unrecorded(l: &Loaded, entries: &[crate::ledger::Entry]) -> Result<Vec<Upload>, String> {
+    let Some(dir) = catalog_dir(l) else { return Ok(Vec::new()) };
+    let path = dir.join("tracker/log.jsonl");
+    let log = match std::fs::read(&path) {
+        Ok(b) => String::from_utf8_lossy(&b).to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut recorded = std::collections::HashSet::new();
+    for (i, line) in log.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+        let event: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+        recorded.extend(event["key"].as_str().map(str::to_string));
+    }
+    let mut out: Vec<Upload> = Vec::new();
+    for e in entries.iter().filter(|e| e.shipped()) {
+        let (Some(platform), Some(build), Some(version)) = (&e.platform, &e.build, &e.version) else { continue };
+        let base = crate::version::Version::parse(version).map(|v| v.base().to_string()).unwrap_or(version.clone());
+        let Some(release) = release_id(l, &base) else { continue };
+        let platform = l.cfg.platforms.get(platform).and_then(|p| p.concordance.clone()).unwrap_or(platform.clone());
+        let key = upload_key(e);
+        if !recorded.insert(key.clone()) {
+            continue;
+        }
+        let what = format!("{release} {platform} build {build} ({})", crate::util::short(&e.commit));
+        let args = [
+            "log",
+            "uploaded",
+            &release,
+            "--platform",
+            &platform,
+            "--build",
+            build,
+            "--commit",
+            &e.commit,
+            "--catalog",
+            &dir.display().to_string(),
+            "--key",
+            &key,
+            "--by",
+            &e.by,
+            "--at",
+            &e.at,
+        ]
+        .map(str::to_string)
+        .to_vec();
+        out.push(Upload { key, args, what });
+    }
+    Ok(out)
+}
+
+/// Writes one upload into the catalog's log.
+pub fn record(l: &Loaded, u: &Upload) -> Result<(), String> {
+    let out = command(l)?.args(&u.args).output().map_err(|e| format!("cannot run concordance: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(crate::util::redact(&format!("{}: {}", u.what, String::from_utf8_lossy(&out.stderr).trim())))
+}
+
+/// Concordance, with the cleared environment every configured command gets.
+fn command(l: &Loaded) -> Result<Command, String> {
+    let c = l.cfg.concordance.as_ref().ok_or("no [concordance] table")?;
+    let path = l.run_path();
+    let mut cmd = Command::new(crate::steps::resolve_program(&l.expand(&c.bin), &l.root, &path)?);
+    cmd.current_dir(&l.root).env_clear().env("PATH", &path);
+    for key in crate::steps::BASE_VARS {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    Ok(cmd)
 }

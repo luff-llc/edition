@@ -45,6 +45,15 @@ struct Record {
     entry: Entry,
 }
 
+/// A build number to take on the ledger before a plan's first step.
+struct Claim {
+    platform: String,
+    /// `build_after` for the platform.
+    after: u64,
+    build: u64,
+    entry: Entry,
+}
+
 impl Ctx {
     /// The remote as remote-tracking refs say (read-only commands; unverified).
     fn view(&self) -> Result<RemoteView, String> {
@@ -335,7 +344,7 @@ impl Ctx {
         // Nothing that reaches the ledger may carry credentials from a URL.
         let r = crate::util::redact;
         let mut e = e.clone();
-        for v in [&mut e.command, &mut e.evidence, &mut e.steps, &mut e.pins, &mut e.overrides] {
+        for v in [&mut e.command, &mut e.evidence, &mut e.notes, &mut e.steps, &mut e.pins, &mut e.overrides] {
             for x in v.iter_mut() {
                 *x = r(x);
             }
@@ -429,6 +438,31 @@ impl Ctx {
     /// step and everything after it succeeded, `partial` when its step succeeded and a
     /// later one failed, and `failed` when its step failed or never ran.
     fn run(&self, plan: &Plan, records: Vec<Record>, overrides: &[String]) -> Res {
+        self.run_claiming(plan, records, overrides, None)
+    }
+
+    /// Publishes a claim with the run's receipt, or says the number is gone. Its fields
+    /// all come from the prospective entry the content check has already read.
+    fn claim(&self, plan: &Plan, c: &Claim, receipt: &str) -> Result<(), String> {
+        let (_, push_url) = plan.record_to.as_ref().ok_or("this plan has no ledger to claim a build on")?;
+        let mut e = c.entry.clone();
+        e.id = format!("{}/{}", e.id, &receipt[..8.min(receipt.len())]);
+        e.receipt = Some(receipt.to_string());
+        self.store().append_if(&plan.remote, push_url, &e, &|entries| {
+            let next = ledger::next_build(entries, &c.platform, c.after);
+            if next == c.build {
+                return Ok(());
+            }
+            Err(format!(
+                "{} build {} was taken since the dry run (the next is {next}); nothing was run. Run the dry run again",
+                c.platform, c.build
+            ))
+        })?;
+        crate::say!("claimed {} build {} on the {} branch", c.platform, c.build, self.l.cfg.ledger_branch);
+        Ok(())
+    }
+
+    fn run_claiming(&self, plan: &Plan, records: Vec<Record>, overrides: &[String], claim: Option<Claim>) -> Res {
         let digest = self.config_digest()?;
         let used = self.receipt_used();
         let mut plan = plan.clone();
@@ -474,6 +508,9 @@ impl Ctx {
             let Some(k) = self.mode.confirm.as_deref().filter(|k| crate::util::valid_receipt(k)) else {
                 return Err("no validated receipt for the pending record".into());
             };
+            if let Some(c) = claim.as_ref().filter(|_| created.borrow().is_none()) {
+                self.claim(plan, c, k)?;
+            }
             pending.write(k, &finalize(plan, &records, outcomes, None, Some(k), overrides, true))?;
             *created.borrow_mut() = Some(k.to_string());
             Ok(())
@@ -827,6 +864,14 @@ pub fn bump(c: &Ctx, version: &str) -> Res {
     for (p, _, n) in &changes {
         crate::say!("  [local] {} ({n} occurrence(s))", p.strip_prefix(&l.root).unwrap_or(p).display());
     }
+    // A version commit is one somebody is making anyway, so the catalog catches up in it.
+    let uploads = match l.cfg.concordance {
+        Some(_) => crate::concordance::unrecorded(l, &c.store().load_local()?)?,
+        None => Vec::new(),
+    };
+    for u in &uploads {
+        crate::say!("  [local] record in Concordance: {}", u.what);
+    }
     if !c.mode.apply {
         crate::say!("\nDry run: nothing was written. To write it: --apply");
         return Ok(0);
@@ -835,8 +880,89 @@ pub fn bump(c: &Ctx, version: &str) -> Res {
         let rel = p.strip_prefix(&l.root).map(|r| r.display().to_string()).unwrap_or_default();
         crate::safefs::replace(&l.root, &rel, out)?;
     }
+    for u in &uploads {
+        // The version is written either way; `edition record` tries again.
+        if let Err(e) = crate::concordance::record(l, u) {
+            crate::warn!("edition: not recorded in Concordance: {e}");
+        }
+    }
     crate::say!("written; review with git diff, then commit (lock files may need regenerating by their tool)");
     Ok(0)
+}
+
+// ---------------------------------------------------------------- record
+
+/// Writes the ledger's uploads that the Concordance catalog lacks into its log: a local
+/// change, committed like any other.
+pub fn record_uploads(c: &Ctx) -> Res {
+    let l = &c.l;
+    if l.cfg.concordance.is_none() {
+        return refuse(&["no [concordance] catalog is configured".into()]);
+    }
+    let view = c.view()?;
+    let uploads = crate::concordance::unrecorded(l, &c.entries(Some(&view))?)?;
+    if uploads.is_empty() {
+        crate::say!("The Concordance catalog has every upload on the ledger.");
+        return Ok(0);
+    }
+    for u in &uploads {
+        crate::say!("  [local] record in Concordance: {}", u.what);
+    }
+    if !c.mode.apply {
+        crate::say!("\nDry run: nothing was written. To write it: --apply");
+        return Ok(0);
+    }
+    let failed: Vec<String> = uploads.iter().filter_map(|u| crate::concordance::record(l, u).err()).collect();
+    crate::say!("recorded {} of {}; commit the catalog's log", uploads.len() - failed.len(), uploads.len());
+    if failed.is_empty() {
+        Ok(0)
+    } else {
+        refuse(&failed)
+    }
+}
+
+// ---------------------------------------------------------------- notes
+
+/// What the next build of HEAD would bring to a channel: the text its command gets, and
+/// every reason the notes would refuse it. Run it on a pull request to learn that early.
+pub fn notes(c: &Ctx, channel: &str) -> Res {
+    let l = &c.l;
+    let ch = known_channel(l, channel)?;
+    if l.cfg.notes.is_none() {
+        return refuse(&["set `notes`, the folder of release notes, in edition.toml first".into()]);
+    }
+    let view = c.view()?;
+    let entries = c.entries(Some(&view))?;
+    let Some(head) = c.git.resolve("HEAD") else { return refuse(&["there is no commit yet".into()]) };
+    let version = policy::agreed_version(l, &c.git, Some(&head))?.unwrap_or_default();
+    match crate::notes::bundle(l, &c.git, &entries, channel, &head, &version) {
+        Err(bad) => refuse(&bad),
+        Ok(b) => {
+            crate::say!("{}", crate::notes::text(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)));
+            if b.refused.is_empty() {
+                Ok(0)
+            } else {
+                refuse(&b.refused)
+            }
+        }
+    }
+}
+
+/// Every build a channel got and what each one brought, as Markdown.
+pub fn changelog(c: &Ctx, channel: &str) -> Res {
+    known_channel(&c.l, channel)?;
+    let view = c.view()?;
+    crate::say!("{}", crate::notes::changelog(&c.entries(Some(&view))?, channel).trim_end());
+    Ok(0)
+}
+
+fn known_channel<'a>(l: &'a Loaded, channel: &str) -> Result<&'a crate::config::Channel, String> {
+    l.cfg.channels.get(channel).ok_or_else(|| {
+        format!(
+            "no channel `{channel}` (configured: {})",
+            l.cfg.channels.keys().cloned().collect::<Vec<_>>().join(", ")
+        )
+    })
 }
 
 // ---------------------------------------------------------------- cut
@@ -880,7 +1006,7 @@ pub fn cut(c: &Ctx, line: &str) -> Res {
             l.cfg.main
         ));
     }
-    let want_dev = format!("{line}.0-{}", l.cfg.lines.dev_suffix);
+    let want_dev = l.dev_version(ma, mi);
     match policy::agreed_version(l, &c.git, Some(&from_commit)) {
         Ok(Some(v)) if v == want_dev => {}
         Ok(Some(v)) => crate::say!("warning: main builds as {v}, not {want_dev}; check you are cutting the right line"),
@@ -898,7 +1024,7 @@ pub fn cut(c: &Ctx, line: &str) -> Res {
     }
     plan.fact("action", "cut");
     plan.fact("commit", &from_commit);
-    let next_dev = format!("{ma}.{}.0-{}", mi + 1, l.cfg.lines.dev_suffix);
+    let next_dev = l.dev_version(ma, mi + 1);
     plan.steps = vec![
         c.git_step(
             Kind::Local,
@@ -1330,7 +1456,8 @@ fn expand_cmd(c: &Ctx, template: &[String], vals: &[(&str, &str)]) -> Result<(Ve
             Some(n) => {
                 let v = vals.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).unwrap_or("");
                 if v.is_empty() {
-                    return Err(format!("{{{n}}} has no value for this deploy"));
+                    let hint = if n == "build" { "; pass --build <label>" } else { "" };
+                    return Err(format!("{{{n}}} has no value for this deploy{hint}"));
                 }
                 argv.push(v.to_string());
                 shown.push(v.to_string());
@@ -1372,6 +1499,7 @@ fn cmd_step(
         program: std::path::PathBuf::new(),
         dest: None,
         in_tree: false,
+        history: false,
     })
 }
 /// The build label a registry channel takes from its version: only a well-formed final
@@ -1420,12 +1548,7 @@ fn parity_gate(l: &Loaded, version: &str) -> Result<String, String> {
 
 pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let l = &c.l;
-    let ch = l.cfg.channels.get(channel).ok_or_else(|| {
-        format!(
-            "no channel `{channel}` (configured: {})",
-            l.cfg.channels.keys().cloned().collect::<Vec<_>>().join(", ")
-        )
-    })?;
+    let ch = known_channel(l, channel)?;
     let mut problems = c.input_problems();
     if !valid_ref(r) {
         return refuse(&[format!("{r:?} is not a valid ref name")]);
@@ -1456,8 +1579,31 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
             if ch.approval == Approval::Touch { " (the command will also ask for a hardware key touch)" } else { "" }
         ));
     }
-    let mut build =
-        c.build.clone().or_else(|| ch.platform.as_deref().and_then(|p| platform_build(l, &c.git, p, &commit)));
+    let entries = match c.entries((!dev).then_some(&view)) {
+        Ok(e) => e,
+        Err(e) => return refuse(&[e]),
+    };
+    // A platform whose builds the ledger counts: a commit moving on from another channel
+    // keeps its build; anything else takes the next number, claimed before the upload. A dev
+    // deploy leaves nothing on the ledger, so it cannot take a number: its label is --build's.
+    let counted = ch.platform.as_deref().and_then(|p| Some((p, l.cfg.platforms.get(p)?.build_after?)));
+    let mut claimed = None;
+    let mut build = match counted {
+        Some(_) if dev => c.build.clone(),
+        Some((p, after)) => {
+            if c.build.is_some() {
+                problems.push(format!(
+                    "{p} build numbers come from the ledger, so --build is not taken (raise platforms.{p}.build_after past numbers used elsewhere)"
+                ));
+            }
+            Some(ledger::build_to_move(&entries, p, channel, &commit).unwrap_or_else(|| {
+                let next = ledger::next_build(&entries, p, after);
+                claimed = Some((p.to_string(), after, next));
+                next.to_string()
+            }))
+        }
+        None => c.build.clone().or_else(|| ch.platform.as_deref().and_then(|p| platform_build(l, &c.git, p, &commit))),
+    };
     if let Some(b) = &build {
         if !valid_build(b) {
             problems.push(format!("build label {b:?} read from the build file may use only letters, digits and dots"));
@@ -1480,7 +1626,6 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     }
     // Readiness gate: channels that must already hold this commit, per the ledger.
     if !ch.requires.is_empty() {
-        let entries = c.entries(Some(&view))?;
         for req in &ch.requires {
             let held = entries.iter().any(|e| {
                 e.action == "deploy"
@@ -1513,6 +1658,17 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
             }
         }
     }
+    let brings = match crate::notes::bundle(l, &c.git, &entries, channel, &commit, &version_now) {
+        Ok(b) => {
+            // Dev takes any ref, so a feature that is not due is only pointed out there.
+            if dev { &mut verdict.notes } else { &mut problems }.extend(b.refused.iter().cloned());
+            b
+        }
+        Err(bad) => {
+            problems.extend(bad);
+            Default::default()
+        }
+    };
     if !view.online() {
         verdict.notes.push(format!("remote state unverified: {} was not read (dev tier only)", l.cfg.remote));
     }
@@ -1527,6 +1683,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let build_label = build.clone();
     let build = build.unwrap_or_default();
     let host = crate::config::target_host(&ch.target).unwrap_or_default();
+    let notes = crate::notes::text(&brings.lines(), "\u{2022}", crate::notes::limit(&ch.kind));
     let vals: Vec<(&str, &str)> = vec![
         ("commit", &commit),
         ("version", &version),
@@ -1534,6 +1691,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         ("channel", channel),
         ("target", &ch.target),
         ("target_host", &host),
+        ("notes", &notes),
     ];
     let title = format!("Deploy {r} ({}) to {channel} [{} tier, {}]", short(&commit), ch.tier.name(), ch.target);
     let mut plan = Plan::new(&title, &l.cfg.remote);
@@ -1557,6 +1715,11 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     if let Some(a) = &c.approved_by {
         plan.fact("approved-by", a);
     }
+    if l.cfg.notes.is_some() {
+        plan.fact("notes", &notes);
+        plan.remarks.push(format!("release notes, {} new to {channel}:", brings.new.len()));
+        plan.remarks.extend(notes.lines().map(|n| format!("  {n}")));
+    }
     match ch.owner.as_ref() {
         Some(o) if !o.run.is_empty() => plan.fact("owner-check", &o.run.join(" ")),
         Some(o) => plan.fact("owner", &format!("none: {}", o.none.clone().unwrap_or_default())),
@@ -1574,7 +1737,14 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
             return refuse(&[format!("cannot read the tree of {}", short(&commit))]);
         };
         let limits = l.cfg.check_tree.limits();
-        let entries = match crate::checktree::list(&c.git, &tree, &limits) {
+        let history = if ch.checks.iter().any(|n| l.cfg.checks.get(n).is_some_and(|ck| ck.history)) {
+            let tags = c.git.tags_on(&commit)?;
+            plan.fact("checks-history", &tags);
+            Some(tags)
+        } else {
+            None
+        };
+        let listed = match crate::checktree::list(&c.git, &tree, &limits) {
             Ok(e) => e,
             Err(e) => return refuse(&[format!("channel {channel}: the checks cannot run on {}: {e}", short(&commit))]),
         };
@@ -1586,8 +1756,8 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         plan.fact("checks-method", crate::checktree::METHOD);
         plan.fact("checks-dir", &base.display().to_string());
         plan.check_tree =
-            Some(steps::CheckTree { commit: commit.clone(), tree, base, limits, listed: entries.clone() });
-        Some(entries)
+            Some(steps::CheckTree { commit: commit.clone(), tree, base, limits, listed: listed.clone(), history });
+        Some(listed)
     } else {
         None
     };
@@ -1595,7 +1765,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         let mut steps = Vec::new();
         if let Some(ct) = &plan.check_tree {
             steps.push(Step::note(&format!(
-                "each check runs in a fresh copy of the tree of {} ({}), written by Edition into {}/<receipt>-<n>/tree after the receipt is spent and removed when the check ends; not on this checkout, and without its untracked or ignored files, git metadata (git finds no repository there), submodules or filters",
+                "each check runs in a fresh copy of the tree of {} ({}), written by Edition into {}/<receipt>-<n>/tree after the receipt is spent and removed when the check ends; not on this checkout, and without its untracked or ignored files, submodules or filters, and with git history only for a check that sets `history` (elsewhere git finds no repository)",
                 short(&commit),
                 short(&ct.tree),
                 ct.base.display()
@@ -1605,6 +1775,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
             if let Some(ck) = l.cfg.checks.get(name).filter(|ck| ck.kind == "command") {
                 let mut s = cmd_step(c, Kind::Check, &format!("check {name}"), &ck.run, &ck.env, &vals)?;
                 s.in_tree = true;
+                s.history = ck.history;
                 let prog = s.argv.first().cloned().unwrap_or_default();
                 if prog.contains('/') && !std::path::Path::new(&prog).is_absolute() {
                     let ok = tree_entries.as_ref().is_some_and(|e| crate::checktree::is_executable(e, &prog));
@@ -1617,6 +1788,12 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
                 }
                 steps.push(s);
             }
+        }
+        if let Some((p, _, n)) = &claimed {
+            steps.push(Step::note(&format!(
+                "before anything runs, claim {p} build {n} on the {} branch (refused if another build took it)",
+                l.cfg.ledger_branch
+            )));
         }
         let kind = if dev { Kind::Local } else { Kind::Outward };
         let mut run =
@@ -1664,27 +1841,13 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     };
     let run_index =
         steps_list.iter().position(|s| s.kind == Kind::Outward || (dev && s.kind == Kind::Local)).unwrap_or(0);
-    let concordance_platform = ch
-        .platform
-        .as_ref()
-        .filter(|_| l.cfg.concordance.is_some())
-        .map(|p| l.cfg.platforms.get(p).and_then(|x| x.concordance.clone()).unwrap_or_else(|| p.clone()));
-    if let (Some(platform), false) = (&concordance_platform, dev) {
-        let base = Version::parse(&version).map(|v| v.base().to_string()).unwrap_or(version.clone());
-        if let Some(rid) = crate::concordance::release_id(l, &base) {
-            let key = format!("edition:{channel}:{}:{build}", short(&commit));
-            if let Some(argv) = crate::concordance::log_uploaded(l, &rid, platform, &build, &commit, &key, &c.by) {
-                steps_list.push(Step::plain(
-                    Kind::After,
-                    &format!("record build {build} for Concordance release {rid}"),
-                    argv,
-                    &l.root,
-                ));
-            }
-        }
-    }
     if !dev {
         steps_list.push(Step::note(&format!("append an entry to the {} branch", l.cfg.ledger_branch)));
+        if ch.platform.is_some() && l.cfg.concordance.is_some() {
+            steps_list.push(Step::note(&format!(
+                "build {build} reaches the Concordance catalog with the next `edition bump` (or `edition record`)"
+            )));
+        }
     }
     plan.steps = steps_list;
     if dev {
@@ -1712,7 +1875,18 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     e.approved_by = c.approved_by.clone();
     e.evidence = gate_evidence;
     e.pins = pin_text;
-    c.run(&plan, vec![Record { index: run_index, entry: e }], &[])
+    e.notes = brings.told();
+    let claim = claimed.map(|(platform, after, build)| {
+        let mut entry = e.clone();
+        entry.id = format!("{}/claim-build/{channel}/{}", e.at, short(&commit));
+        entry.action = "claim-build".into();
+        entry.result = "ok".into();
+        // It says a number is taken, not that a channel got anything.
+        (entry.channel, entry.tier, entry.target) = (None, None, None);
+        (entry.evidence, entry.notes, entry.pins) = Default::default();
+        Claim { platform, after, build, entry }
+    });
+    c.run_claiming(&plan, vec![Record { index: run_index, entry: e }], &[], claim)
 }
 
 /// Deploys what `from` holds (per the ledger) to `to`. For a prod target the held

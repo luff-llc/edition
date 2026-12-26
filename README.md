@@ -29,7 +29,8 @@ comes next.
 
 ## The model in brief
 
-- `main` carries the next version and builds as `X.Y.0-dev`.
+- `main` carries the next version and builds as `X.Y.0-dev`, or as plain `X.Y.Z` when it ships
+  where a suffix is refused (`[lines] dev_suffix = ""`, for the App Store).
 - `release/X.Y` carries a shipped line and takes fixes; lines merge forward into `main`,
   never the reverse.
 - Tags are made on release lines: `vX.Y.Z` for releases, `vX.Y.Z-rc.N` for candidates.
@@ -81,6 +82,9 @@ edition hotfix finish 0.5.3            # one plan: tag, publish, open the forwar
 edition forward                        # pull requests: release/* -> main
 
 edition hooks install --apply          # pre-push: content check, versions, pins
+edition notes testflight-internal      # what the next build brings its testers; run it on a pull request
+edition changelog testflight-internal  # every build and its notes, as Markdown
+edition record --apply                 # uploads into the Concordance catalog (bump does it too)
 edition ledger --channel staging-home
 edition ledger migrate                 # move an in-tree ledger file to the ledger branch
 edition ledger reconcile               # publish an outcome a crash or outage left pending
@@ -110,6 +114,32 @@ Commands run from the repository root.
 Set `[release] check = ["cargo", "test"]` in `edition.toml` to make `edition check` run
 that command on the current line. Release tag plans show the passing check and require
 a passing result for the tag commit's own tree at the current release-line tip.
+
+### Release notes and build numbers
+
+With `notes = "changes"`, each change brings one file in its own pull request:
+
+```toml
+# changes/keep-search-place.toml
+kind = "fix"
+note = "Search keeps your place when you open a result."
+
+# changes/speed.toml
+kind = "feature"
+note = "Listen at up to three times the speed."
+item = "player.speed"        # its Concordance id; or, with no entry there, version = "1.4.0"
+```
+
+A build collects the notes its channel has not had yet, per the ledger, and hands them to
+the channel's command as `{notes}`, an `env` value, cut to what the store takes. No file is
+moved or edited to make a build, and a file that is out is not reused. A feature is refused
+in a build of any version but the one it is planned for. `platforms = ["ios"]` keeps a note
+to some platforms. The format is `Note` in `src/notes.rs`, and the rules are the tests in
+`tests/notes.rs`.
+
+`[platforms.ios] build_after = 78` has Edition number the builds: the next after every one
+on the ledger, claimed there before the upload starts, so two builds never share one. The
+command gets it as `{build}` and must stamp it.
 
 ### Reusing verified results
 

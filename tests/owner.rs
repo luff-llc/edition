@@ -69,6 +69,10 @@ fn a_running_service_names_its_owner_check_or_why_it_needs_none() {
     let out = edition(&work, &["deploy", "staging-home", "main"]);
     assert_eq!(out.code, 2, "{}", out.all());
     assert!(out.stderr.contains("a staging home has one owner at a time"), "{}", out.stderr);
+    // It gives the lines to add, and one of them, added as printed, is enough.
+    let line = out.stderr.lines().find(|l| l.trim().starts_with("owner = { none")).expect("the line to add");
+    write(&work, "edition.toml", &missing.replacen("probe = [\"true\"]", &format!("probe = [\"true\"]\n{line}"), 1));
+    assert_ne!(edition(&work, &["status"]).code, 2, "{line}");
 
     for (name, owner, says) in [
         ("owner-both", "owner = { run = [\"true\"], none = \"x\" }", "either `run` or `none"),

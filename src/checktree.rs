@@ -14,7 +14,7 @@
 //!
 //! **What a tree may hold.** No path component that git itself would treat as `.git`
 //! (in any case, with trailing dots or spaces, as the 8.3 name `git~1`, or with the
-//! code points HFS+ ignores), no link that is absolute or climbs with `..`, and no path
+//! code points HFS+ ignores), no link that is absolute or leads out of the tree, and no path
 //! that collides with another on this file system (case or Unicode normalisation): each
 //! refuses the run. A submodule's place is an empty directory.
 //!
@@ -38,7 +38,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// How the tree is written, as bound in the plan.
-pub const METHOD: &str = "edition-blobs-v2 (git ls-tree -r -l + streamed git cat-file --batch; a fresh tree per check; no checkout, filters, attributes, hooks, submodules, lazy fetch, .git paths or escaping links)";
+pub const METHOD: &str = "edition-blobs-v3 (git ls-tree -r -l + streamed git cat-file --batch; a fresh tree per check; no checkout, filters, attributes, hooks, submodules, lazy fetch, .git paths or escaping links)";
 
 const MARKER: &str = "edition-check-tree v1";
 
@@ -108,18 +108,56 @@ fn check_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A link target may only lead down inside the tree: relative, no `..`, not empty.
+/// What a link target may be on its own: relative, not empty, not into `.git`. Where it
+/// leads is checked once the tree is written (`check_leads_inside`).
 fn check_link(path: &str, target: &[u8]) -> Result<(), String> {
     let t = std::str::from_utf8(target).map_err(|_| format!("the link {path} has a target that is not UTF-8"))?;
     let tp = Path::new(t);
-    if t.is_empty()
-        || tp.is_absolute()
-        || !tp.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(format!("the link {path} points to {t:?}, outside the tree or upward"));
+    if t.is_empty() || tp.is_absolute() {
+        return Err(format!("the link {path} points to {t:?}, outside the tree"));
     }
     if let Some(c) = t.split('/').find(|c| is_git_component(c)) {
         return Err(format!("the link {path} points into {c:?}"));
+    }
+    Ok(())
+}
+
+/// How many links a path may pass through; systems stop following at 40 or fewer.
+const MAX_LINKS: usize = 40;
+
+/// Follows the link at `path` through the written tree as the system would, one component
+/// at a time, and refuses it if it is ever above the tree's root. A `..` after a link to a
+/// directory climbs from where that link leads, so the text of the target alone cannot
+/// tell; names are looked up on this file system, so its case rules are the ones applied.
+fn check_leads_inside(dir: &Path, path: &str) -> Result<(), String> {
+    let mut at: Vec<std::ffi::OsString> = Vec::new();
+    let mut todo: Vec<std::ffi::OsString> = Path::new(path).iter().rev().map(Into::into).collect();
+    let mut links = 0;
+    while let Some(c) = todo.pop() {
+        if c == "." {
+            continue;
+        }
+        if c == ".." {
+            if at.pop().is_none() {
+                return Err(format!("the link {path} leads outside the tree"));
+            }
+            continue;
+        }
+        at.push(c);
+        let full = dir.join(at.iter().collect::<PathBuf>());
+        match std::fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(format!("the link {path} passes through more than {MAX_LINKS} links, or a loop"));
+                }
+                let target = std::fs::read_link(&full).map_err(|e| format!("{path}: {e}"))?;
+                at.pop();
+                todo.extend(target.iter().rev().map(std::ffi::OsString::from));
+            }
+            // A name that is not there leads nowhere yet; `..` after it still counts.
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -387,6 +425,7 @@ fn write_tree(git: &Git, dir: &Path, tree: &Tree, limits: &Limits) -> Result<(),
     let oids: Vec<String> = blobs.iter().map(|(_, e)| e.oid.clone()).collect();
     let mut i = 0;
     let mut total: u64 = 0;
+    let mut links: Vec<(String, Vec<u8>)> = Vec::new();
     git.cat_blobs(&oids, &mut |oid, size, data| {
         let (path, e) = blobs.get(i).ok_or("more blobs than asked for")?;
         i += 1;
@@ -409,9 +448,7 @@ fn write_tree(git: &Git, dir: &Path, tree: &Tree, limits: &Limits) -> Result<(),
                 return Err(format!("the link {path} has a target over 4096 bytes"));
             }
             check_link(path, &target)?;
-            use std::os::unix::ffi::OsStrExt;
-            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), &full)
-                .map_err(|err| format!("{path}: {err} ({COLLIDE})"))?;
+            links.push((path.to_string(), target));
         } else {
             let mode = if e.mode == "100755" { 0o755 } else { 0o644 };
             let mut f = std::fs::OpenOptions::new()
@@ -428,10 +465,60 @@ fn write_tree(git: &Git, dir: &Path, tree: &Tree, limits: &Limits) -> Result<(),
     if i != blobs.len() {
         return Err(format!("git returned {i} of {} blobs", blobs.len()));
     }
-    Ok(())
+    // Links come last, so no file is ever written through one, and are followed only once
+    // all of them are there.
+    for (path, target) in &links {
+        use std::os::unix::ffi::OsStrExt;
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), dir.join(path))
+            .map_err(|err| format!("{path}: {err} ({COLLIDE})"))?;
+    }
+    links.iter().try_for_each(|(path, _)| check_leads_inside(dir, path))
 }
 
 impl Materialised {
+    /// Makes git work in the tree, with the history of `commit` and nothing else: a private
+    /// repository beside the tree with a copy of the objects those reach, none of the clone's
+    /// configuration, hooks, branches or remotes, and HEAD at `commit` and the given
+    /// tags. What the check writes there goes with the tree. Call it after `verify`: it adds
+    /// the `.git` file that points at the repository.
+    pub fn add_history(&self, git: &Git, commit: &str, tags: &str) -> Result<(), String> {
+        let path = |p: &str| -> Result<PathBuf, String> {
+            let p = git.run(&["rev-parse", "--path-format=absolute", "--git-path", p])?;
+            std::fs::canonicalize(&p).map_err(|e| format!("{p}: {e}"))
+        };
+        let own = Git { dir: self.dir.clone(), env: git.env.clone() };
+        let store = self.home.join("git");
+        let format = if self.sha256 { "--object-format=sha256" } else { "--object-format=sha1" };
+        own.run(&["init", "-q", "--template=", format, "--separate-git-dir", &store.display().to_string()])?;
+        let write = |name: &str, text: &str| -> Result<(), String> {
+            let p = store.join(name);
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        // Its own pack of what the commit and its tags reach, so nothing else in the clone
+        // (other branches, stashes, dropped commits) can be read from it.
+        let mut clone = git.clone();
+        clone.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+        let tips: String = tags.lines().filter_map(|l| Some(format!("{}\n", l.split_once(' ')?.0))).collect();
+        let pack = store.join("objects/pack/pack").display().to_string();
+        clone.run_input(&["pack-objects", "-q", "--revs", &pack], &format!("{commit}\n{tips}"))?;
+        // A shallow clone's history ends where the clone's does.
+        if let Ok(shallow) = path("shallow") {
+            write("shallow", &std::fs::read_to_string(&shallow).map_err(|e| e.to_string())?)?;
+        }
+        let refs: String = tags
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(oid, name)| format!("create {name} {oid}\n"))
+            .collect();
+        own.run_input(&["update-ref", "--stdin"], &refs)?;
+        own.run(&["update-ref", "--no-deref", "HEAD", commit])?;
+        own.run(&["read-tree", "HEAD"])?;
+        Ok(())
+    }
+
     /// Compares the directory with the bound tree exactly: every entry with its mode and
     /// content, and nothing else. Links are read, never followed; files are hashed as
     /// they are read.
@@ -554,11 +641,11 @@ mod tests {
     }
 
     #[test]
-    fn links_lead_only_down() {
-        for ok in ["a", "a/b", "./a", "a/./b"] {
+    fn a_link_target_is_relative_and_not_git() {
+        for ok in ["a", "a/b", "./a", "a/./b", "../x", "a/.."] {
             assert!(check_link("l", ok.as_bytes()).is_ok(), "{ok}");
         }
-        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/..", ".git/config", "a/.GIT"] {
+        for bad in ["", "/etc/passwd", ".git/config", "a/.GIT", "../.git/config"] {
             assert!(check_link("l", bad.as_bytes()).is_err(), "{bad}");
         }
     }

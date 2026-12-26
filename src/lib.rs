@@ -15,6 +15,7 @@ pub mod gitcfg;
 pub mod inflight;
 pub mod ledger;
 pub mod ledger_store;
+pub mod notes;
 pub mod pending;
 pub mod policy;
 pub mod results;
