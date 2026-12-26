@@ -252,7 +252,7 @@ fn a_claim_alone_puts_nothing_on_a_channel() {
 
 #[test]
 fn a_dev_deploy_takes_no_number() {
-    let dev = "\n[channels.phone]\ntier = \"dev\"\nkind = \"device\"\ntarget = \"phone\"\nplatform = \"ios\"\nrun = [\"true\", \"{build}\"]\n";
+    let dev = "\n[channels.phone]\ntier = \"dev\"\nkind = \"local\"\ntarget = \"phone\"\nplatform = \"ios\"\nrun = [\"true\", \"{build}\"]\n";
     let a = app("build-dev", dev);
     a.refused(&["deploy", "phone", "main"], "{build} has no value for this deploy; pass --build <label>");
     assert_eq!(edition(&a.work, &["deploy", "phone", "main", "--build", "local", "--apply"]).code, 0);
@@ -1014,7 +1014,11 @@ fn configurations_that_cannot_work_are_refused() {
         ),
         (
             format!("{base}notes = \"n\"\n{}", registry.replace("\"registry\"", "\"play\"")),
-            "channel r: no kind `play`; it is one of home, service, device, testflight, play-testing,",
+            "channel r: no kind `play`; it is one of local, home, service, testflight, play-testing,",
+        ),
+        (
+            format!("{base}notes = \"n\"\n{}", registry.replace("\"registry\"", "\"local\"")),
+            "channel r: kind `local` is for the dev tier",
         ),
         (format!("{base}notes = \"../x\"\n"), "inside the repository"),
         (format!("{base}[lines]\nreleased = \"1.2\"\n"), "lines.released is a release version"),

@@ -148,6 +148,8 @@ TestFlight's internal group, a Play track, an app store. Each declares a tier, a
 a target, the platform it ships, the checks it needs, and the command that performs it.
 The kind is one Edition knows (`CHANNEL_KINDS` in `src/config.rs`): the owner, candidates and
 the length of notes depend on it, so any other is refused with the list.
+A site or server, wherever it is hosted, is a `service` (a Colophon one a `home`). `local` is
+a build for whoever made it, on the dev tier only.
 
 | Tier | Accepts | Approval | Ledger |
 | --- | --- | --- | --- |

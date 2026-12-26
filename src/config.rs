@@ -769,10 +769,13 @@ pub const OWNER_PASS_SUFFIXES: &[&str] =
     &["_SESSION", "_SESSION_ID", "_THREAD_ID", "_CONVERSATION_ID", "_HARNESS", "_HOST", "_PANE", "SSH_TTY"];
 /// Stores take a submission and keep every one; they are not a service one owner changes.
 pub const STORE_KINDS: &[&str] = &["app-store", "play-production"];
-/// What keeps running where it is put: a server, or a machine at hand.
-pub const SERVICE_KINDS: &[&str] = &["home", "service", "device"];
+/// What keeps running where it is put, and so has one owner at a time: a home, or any other
+/// server or hosted site.
+pub const SERVICE_KINDS: &[&str] = &["home", "service"];
+/// A build for whoever made it: a simulator, a device on the desk, a debug build. Dev tier only.
+pub const LOCAL_KINDS: &[&str] = &["local"];
 /// Every channel kind. The rules for owners, candidates and the length of notes follow from it.
-pub const CHANNEL_KINDS: [&[&str]; 4] = [SERVICE_KINDS, REVIEW_KINDS, STORE_KINDS, REGISTRY_KINDS];
+pub const CHANNEL_KINDS: [&[&str]; 5] = [LOCAL_KINDS, SERVICE_KINDS, REVIEW_KINDS, STORE_KINDS, REGISTRY_KINDS];
 
 /// Placeholders a command may use, each as a whole argument or environment value.
 /// Commands get the verified commit, never a ref name that could move.
@@ -1063,6 +1066,9 @@ impl Loaded {
                     ch.kind,
                     CHANNEL_KINDS.concat().join(", ")
                 ));
+            }
+            if ch.tier != Tier::Dev && LOCAL_KINDS.contains(&ch.kind.as_str()) {
+                errs.push(format!("channel {name}: kind `{}` is for the dev tier; a server is a `service`", ch.kind));
             }
             let exclusive = ch.tier != Tier::Dev && SERVICE_KINDS.contains(&ch.kind.as_str());
             match &ch.owner {
