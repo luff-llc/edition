@@ -730,7 +730,7 @@ pub fn execute(
                 break;
             }
             if let Some(tags) = ct.history.as_deref().filter(|_| s.history) {
-                if let Err(e) = m.add_history(git, &ct.commit, tags) {
+                if let Err(e) = m.add_history(git, &ct.commit, tags, &ct.limits) {
                     let why = format!("{}: git history was not set up: {e}; nothing further was run", s.what);
                     crate::warn!("edition: {why}");
                     stopped = Some(why);

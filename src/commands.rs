@@ -866,7 +866,10 @@ pub fn bump(c: &Ctx, version: &str) -> Res {
     }
     // A version commit is one somebody is making anyway, so the catalog catches up in it.
     let uploads = match l.cfg.concordance {
-        Some(_) => crate::concordance::unrecorded(l, &c.store().load_local()?)?,
+        Some(_) => c.store().load_local().and_then(|e| crate::concordance::unrecorded(l, &e)).unwrap_or_else(|e| {
+            crate::warn!("edition: uploads not recorded in Concordance: {e}");
+            Vec::new()
+        }),
         None => Vec::new(),
     };
     for u in &uploads {
@@ -938,13 +941,26 @@ pub fn notes(c: &Ctx, channel: &str) -> Res {
     match crate::notes::bundle(l, &c.git, &entries, channel, &head, &version) {
         Err(bad) => refuse(&bad),
         Ok(b) => {
-            crate::say!("{}", crate::notes::text(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)));
-            if b.refused.is_empty() {
+            crate::say!("{}", crate::notes::fit(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)).0);
+            let refused = [b.refused, b.reworded].concat();
+            if refused.is_empty() {
                 Ok(0)
             } else {
-                refuse(&b.refused)
+                refuse(&refused)
             }
         }
+    }
+}
+
+/// Checks that the change since `base` brings a note or says why it needs none, for a
+/// pull request.
+pub fn noted(c: &Ctx, base: &str) -> Res {
+    match crate::notes::stated(&c.l, &c.git, base)? {
+        Ok(what) => {
+            crate::say!("{what}");
+            Ok(0)
+        }
+        Err(why) => refuse(&[why]),
     }
 }
 
@@ -1662,6 +1678,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         Ok(b) => {
             // Dev takes any ref, so a feature that is not due is only pointed out there.
             if dev { &mut verdict.notes } else { &mut problems }.extend(b.refused.iter().cloned());
+            verdict.notes.extend(b.reworded.iter().cloned());
             b
         }
         Err(bad) => {
@@ -1683,7 +1700,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let build_label = build.clone();
     let build = build.unwrap_or_default();
     let host = crate::config::target_host(&ch.target).unwrap_or_default();
-    let notes = crate::notes::text(&brings.lines(), "\u{2022}", crate::notes::limit(&ch.kind));
+    let (notes, shown) = crate::notes::fit(&brings.lines(), "\u{2022}", crate::notes::limit(&ch.kind));
     let vals: Vec<(&str, &str)> = vec![
         ("commit", &commit),
         ("version", &version),
@@ -1875,7 +1892,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     e.approved_by = c.approved_by.clone();
     e.evidence = gate_evidence;
     e.pins = pin_text;
-    e.notes = brings.told();
+    e.notes = brings.told(shown);
     let claim = claimed.map(|(platform, after, build)| {
         let mut entry = e.clone();
         entry.id = format!("{}/claim-build/{channel}/{}", e.at, short(&commit));

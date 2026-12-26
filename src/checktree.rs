@@ -48,6 +48,7 @@ pub struct Limits {
     pub max_entries: u64,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
+    pub max_history_bytes: u64,
     /// The listing itself: paths and their metadata, in bytes.
     pub max_listing_bytes: u64,
 }
@@ -58,6 +59,7 @@ impl Default for Limits {
             max_entries: 100_000,
             max_file_bytes: 256 << 20,
             max_total_bytes: 2 << 30,
+            max_history_bytes: 8 << 30,
             max_listing_bytes: 32 << 20,
         }
     }
@@ -481,7 +483,7 @@ impl Materialised {
     /// configuration, hooks, branches or remotes, and HEAD at `commit` and the given
     /// tags. What the check writes there goes with the tree. Call it after `verify`: it adds
     /// the `.git` file that points at the repository.
-    pub fn add_history(&self, git: &Git, commit: &str, tags: &str) -> Result<(), String> {
+    pub fn add_history(&self, git: &Git, commit: &str, tags: &str, limits: &Limits) -> Result<(), String> {
         let path = |p: &str| -> Result<PathBuf, String> {
             let p = git.run(&["rev-parse", "--path-format=absolute", "--git-path", p])?;
             std::fs::canonicalize(&p).map_err(|e| format!("{p}: {e}"))
@@ -502,8 +504,18 @@ impl Materialised {
         let mut clone = git.clone();
         clone.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
         let tips: String = tags.lines().filter_map(|l| Some(format!("{}\n", l.split_once(' ')?.0))).collect();
+        let revs = format!("{commit}\n{tips}");
+        let size = clone.run_input(&["rev-list", "--objects", "--disk-usage", "--stdin"], &revs)?;
+        if size.parse::<u64>().map_err(|_| format!("unexpected size of the history: {size:?}"))?
+            > limits.max_history_bytes
+        {
+            return Err(format!(
+                "the history takes {size} bytes, over the {} allowed (check_tree.max_history_bytes)",
+                limits.max_history_bytes
+            ));
+        }
         let pack = store.join("objects/pack/pack").display().to_string();
-        clone.run_input(&["pack-objects", "-q", "--revs", &pack], &format!("{commit}\n{tips}"))?;
+        clone.run_input(&["pack-objects", "-q", "--revs", &pack], &revs)?;
         // A shallow clone's history ends where the clone's does.
         if let Ok(shallow) = path("shallow") {
             write("shallow", &std::fs::read_to_string(&shallow).map_err(|e| e.to_string())?)?;

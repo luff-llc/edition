@@ -60,14 +60,17 @@ pub fn run(l: &Loaded, online: bool) -> Report {
     lines(l, &git, &view, &mut r);
     tag_versions(l, &git, &view, &mut r);
     superseded(l, &git, &mut r);
+    pins(l, &git, online, &mut r);
+    // Which reads the ledger the notes are judged by.
+    ledger_checks(l, &git, &view, &mut r);
     if let Some(tip) = view.branch(&l.cfg.main).filter(|_| l.cfg.notes.is_some()) {
-        match crate::notes::read(l, &git, tip) {
+        // A ledger that cannot be read is reported by its own check above.
+        let entries = crate::ledger_store::Store::new(&git, &l.cfg.ledger_branch).load_local().unwrap_or_default();
+        match crate::notes::read(l, &git, &entries, tip) {
             Ok(n) => r.ok.push(format!("{} release note(s) on {} are well formed", n.len(), l.cfg.main)),
             Err(bad) => r.errors.extend(bad),
         }
     }
-    pins(l, &git, online, &mut r);
-    ledger_checks(l, &git, &view, &mut r);
     crate::content::verify(l, &git, &mut r);
     r
 }

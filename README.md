@@ -130,12 +130,15 @@ note = "Listen at up to three times the speed."
 item = "player.speed"        # its Concordance id; or, with no entry there, version = "1.4.0"
 ```
 
+`kind` is `fix`, `better` (it was there and got better) or `feature`; they are listed under
+Fixed, Better and New. `edition noted main` fails on a pull request that brings no note,
+unless its last commit says `Note: none, WHY`.
+
 A build collects the notes its channel has not had yet, per the ledger, and hands them to
 the channel's command as `{notes}`, an `env` value, cut to what the store takes. No file is
 moved or edited to make a build, and a file that is out is not reused. A feature is refused
-in a build of any version but the one it is planned for. `platforms = ["ios"]` keeps a note
-to some platforms. The format is `Note` in `src/notes.rs`, and the rules are the tests in
-`tests/notes.rs`.
+in a build of any version but the one it is planned for, and a new `X.Y.0` waits for one. `platforms = ["ios"]` keeps a note to some platforms. The format is `Note` in
+`src/notes.rs`, and the rules are the tests in `tests/notes.rs`.
 
 `[platforms.ios] build_after = 78` has Edition number the builds: the next after every one
 on the ledger, claimed there before the upload starts, so two builds never share one. The

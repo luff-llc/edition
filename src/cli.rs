@@ -33,6 +33,8 @@ USAGE
   edition reuse show <key>               print a result and every request it answered
   edition notes <channel>                what the next build of HEAD brings to a channel (exit 1
                                          when its notes or a feature's plan would refuse it)
+  edition noted <base>                   whether the change since <base> brings a note, or its
+                                         last commit says `Note: none, WHY` (exit 1 if not)
   edition changelog <channel>            every build a channel got and its notes, as Markdown
   edition record                         write uploads into the Concordance catalog (local; bump
                                          does it too)
@@ -259,6 +261,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         "status" => commands::status(&ctx),
         "plan" => commands::plan(&ctx, need(p, 1, "version")?),
         "bump" => commands::bump(&ctx, need(p, 1, "version")?),
+        "noted" => commands::noted(&ctx, need(p, 1, "base (the branch the pull request goes to)")?),
         "record" => commands::record_uploads(&ctx),
         "notes" => commands::notes(&ctx, need(p, 1, "channel")?),
         "changelog" => commands::changelog(&ctx, need(p, 1, "channel")?),
