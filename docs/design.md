@@ -413,8 +413,8 @@ are three kinds of gate:
     variable that points git at a repository or configuration. The tree has no `.git`,
     so `git` in a check finds no repository at all.
   - **History.** A check that sets `history = true` gets a private repository beside its
-    tree: HEAD at the deployed commit, its ancestors and the tags on them, borrowed from the
-    clone's objects. It has no branches, remotes, hooks or configuration of the clone's, and
+    tree, with a copy of the objects it needs: HEAD at the deployed commit, its ancestors and
+    the tags on them, and nothing else the clone holds. It has no branches, remotes, hooks or configuration of the clone's, and
     goes with the tree. The tags are bound in the plan.
   - **Ownership.** One lock, `<that>/.lock`, is held while a tree's directory is created
     and while stale ones are swept. The directory is made with `mkdir`, which fails if
@@ -461,19 +461,28 @@ number on the ledger for that platform, whatever became of it, and above `N`. Th
 published on the ledger branch (`claim-build`, a compare-and-swap that checks the number is
 still free) after the receipt is spent and before anything else runs. A build that fails
 leaves its number spent. A commit another channel of the platform already got keeps its
-number on the next channel. `--build` is refused there.
+number on the next channel. `--build` is refused there. A dev deploy leaves nothing on the
+ledger, so it takes no number: `{build}` there is whatever `--build` says. The claim names
+the platform, commit and build but no channel, so it never reads as something shipped.
 
 ### Release notes
 
-`notes` names a folder with one TOML file per change (`Note` in `src/notes.rs`). A note is
-new to a channel when no build that reached it had the file, so nothing is moved or deleted
-to make a build, a failed build loses no notes, and a channel that skips builds still gets
-all of them. The plan shows the text, binds it, and the ledger entry names the files.
+`notes` names a folder with one TOML file per change (`Note` in `src/notes.rs`). The ledger
+entry of a build keeps the notes it told its channel, text included, and a note is new to a
+channel when no entry for it has the note. So nothing is moved or deleted to make a build, a
+failed build loses no notes, a channel that skips builds still gets all of them, and neither
+that nor `edition changelog` needs an old commit in the clone. The plan shows the text and
+binds it. Once a channel was told about a file, other words in that file are refused there;
+a new change is a new file, a fix that is landed again included.
 
 A feature names its plan: a Concordance `item`, which the release for the build's version
-must carry, or a `version`. In any other version's build it is refused, unless a build of
-its own version already shipped it on some channel. `edition notes <channel>` applies the
-same rules to HEAD, for a pull request.
+must carry, or a `version`. In any other version's build it is refused, unless another
+channel already got it in that version or an earlier one. `edition notes <channel>` applies
+the same rules to HEAD, for a pull request. The gate reads what the note says: a feature
+called a fix, or a change with no note, is for the reviewer of the pull request to catch.
+
+`{notes}` is text a contributor wrote, so it goes only in `env`, never in a command's
+arguments, where a remote shell could run it.
 
 ### Pins
 
@@ -664,7 +673,7 @@ offset. Edition never reads it back.
 
 Placeholders in `run`, `probe`, `env`, `probe_env` and check commands, each a whole argument or value:
 `{commit}` (the verified SHA), `{version}`, `{build}`, `{notes}`, `{channel}`, `{target}`,
-`{var.NAME}`. Environment variables Edition reads: `EDITION_ACTOR`, `EDITION_EVENTS`,
+`{var.NAME}`. `{notes}` goes only in `env`. Environment variables Edition reads: `EDITION_ACTOR`, `EDITION_EVENTS`,
 `EDITION_VAR_<NAME>`, `XDG_CACHE_HOME` and `HOME` (where check trees go).
 
 ## Roadmap

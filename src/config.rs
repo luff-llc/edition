@@ -999,6 +999,10 @@ impl Loaded {
                     continue;
                 }
                 match whole_placeholder(a) {
+                    // An argument can end up in a shell on another machine (ssh joins its own).
+                    Some("notes") if argv.contains(a) => errs.push(format!(
+                        "{what}: {{notes}} is text anyone's pull request can write, so it goes in `env`, never in a command"
+                    )),
                     Some("notes") if c.notes.is_none() => {
                         errs.push(format!("{what}: {{notes}} needs `notes`, the folder of release notes"))
                     }

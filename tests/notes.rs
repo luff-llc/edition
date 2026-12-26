@@ -98,7 +98,7 @@ fn each_channel_gets_the_notes_its_readers_have_not_seen() {
     let (new, old) = log.split_once("## 1.3.0 (79)").expect("two builds, newest first");
     assert!(new.starts_with("## 1.3.0 (80), ") && new.contains("- Covers load again."), "{log}");
     assert!(old.contains("- Search keeps your place.") && !old.contains("Covers") && !log.contains("widget"), "{log}");
-    assert!(ledger_text(&a.work).contains("notes: changes/covers.toml"));
+    assert!(ledger_text(&a.work).contains("fix covers: Covers load again."));
 
     // Nothing new to say is said; the checkout is as clean as it was.
     assert_eq!(a.deploy("ios-internal").code, 0);
@@ -168,8 +168,85 @@ fn a_claim_lands_only_while_the_number_is_still_free() {
         79 => Ok(()),
         n => Err(format!("taken, next {n}")),
     };
-    assert!(store.append_if(&url, &url, &entry("one"), &free).is_ok());
-    assert_eq!(store.append_if(&url, &url, &entry("two"), &free).err().as_deref(), Some("taken, next 80"));
+    // Another clone takes 79 after this one has seen it free and before it pushes.
+    let theirs = other_clone(a.work.parent().expect("root"), "other");
+    let asked = std::cell::Cell::new(0);
+    let raced = store.append_if(&url, &url, &entry("mine"), &|entries| {
+        asked.set(asked.get() + 1);
+        let ok = free(entries);
+        if asked.get() == 1 {
+            let git = Git::new(&theirs);
+            Store::new(&git, "edition/ledger").append(&url, &url, &entry("theirs")).expect("the other claim");
+        }
+        ok
+    });
+    assert_eq!((raced.err().as_deref(), asked.get()), (Some("taken, next 80"), 2));
+    let text = ledger_text(&a.work);
+    assert!(text.contains("\"theirs\"") && !text.contains("\"mine\""), "{text}");
+}
+
+#[test]
+fn a_number_taken_while_the_plan_is_made_stops_the_build() {
+    // Edition asks Concordance about the feature after it has read the ledger and chosen 79;
+    // this one lets another build take 79 at that moment.
+    let bins = tmp("claim-late-bin");
+    executable(
+        &bins,
+        "concordance",
+        "#!/bin/sh\nhere=\"$(dirname \"$0\")\"\nif [ -e \"$here/now\" ]; then rm \"$here/now\"; git --git-dir=\"$here/theirs.git\" push -q \"$(cat \"$here/url\")\" edition/ledger; fi\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.0\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]}]}' > \"$out\"\n",
+    );
+    let bin = bins.join("concordance");
+    let a = app("claim-late", &format!("\n[concordance]\ncatalog = \"spec\"\nbin = \"{}\"\n", bin.display()));
+    a.note("speed", &feature("Listen faster.", "item = \"player.speed\""));
+    a.push("A feature");
+    let origin = a.work.parent().expect("root").join("origin.git").display().to_string();
+    let theirs = bins.join("theirs.git").display().to_string();
+    git(&bins, &["clone", "-q", "--bare", &origin, &theirs]);
+    let other = other_clone(a.work.parent().expect("root"), "other");
+    {
+        use edition::{git::Git, ledger::Entry, ledger_store::Store};
+        let claim = Entry {
+            id: "theirs".into(),
+            action: "claim-build".into(),
+            platform: Some("ios".into()),
+            build: Some("79".into()),
+            ..Default::default()
+        };
+        Store::new(&Git::new(&other), "edition/ledger").append(&theirs, &theirs, &claim).expect("their claim");
+    }
+    write(&bins, "url", &origin);
+    let dry = edition(&a.work, &["deploy", "ios-internal", "main"]);
+    assert!(dry.stdout.contains("claim ios build 79"), "{}", dry.all());
+    write(&bins, "now", "");
+    let ran = edition(&a.work, &["deploy", "ios-internal", "main", "--apply", "--confirm", &dry.receipt()]);
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    assert!(ran.stderr.contains("ios build 79 was taken since the dry run (the next is 80)"), "{}", ran.stderr);
+    assert_eq!(a.uploads(), "", "nothing was built");
+}
+
+#[test]
+fn a_claim_alone_puts_nothing_on_a_channel() {
+    let a = app("claim-only", "");
+    write(&a.root, "uploads.txt.fail", "");
+    assert_eq!(a.deploy("ios-internal").code, 1);
+    let ledger = ledger_text(&a.work);
+    let claim = ledger.split("[[entry]]").find(|e| e.contains("claim-build")).expect("the claim");
+    assert!(claim.contains("build = \"79\"") && !claim.contains("channel") && !claim.contains("tier"), "{claim}");
+    let status = edition(&a.work, &["status"]).stdout;
+    let row = status.lines().find(|l| l.trim().starts_with("ios-internal")).expect("a row");
+    assert!(row.contains("nothing recorded") && !status.contains("(79)"), "{status}");
+    a.refused(&["promote", "ios-internal", "ios-friends"], "the ledger records nothing on ios-internal");
+    assert!(!edition(&a.work, &["changelog", "ios-internal"]).stdout.contains("79"));
+}
+
+#[test]
+fn a_dev_deploy_takes_no_number() {
+    let dev = "\n[channels.phone]\ntier = \"dev\"\nkind = \"device\"\ntarget = \"phone\"\nplatform = \"ios\"\nrun = [\"true\", \"{build}\"]\n";
+    let a = app("build-dev", dev);
+    a.refused(&["deploy", "phone", "main"], "{build} has no value for this deploy; pass --build <label>");
+    assert_eq!(edition(&a.work, &["deploy", "phone", "main", "--build", "local", "--apply"]).code, 0);
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    assert!(a.last().starts_with("build 79"), "{}", a.last());
 }
 
 #[test]
@@ -190,6 +267,12 @@ fn a_feature_ships_only_in_the_version_it_is_planned_for() {
     set_version(&a.work, "1.4.0");
     a.push("1.4.0");
     assert_eq!(a.deploy("ios-internal").code, 0);
+
+    // Out in 1.4.0 does not let an earlier version have it.
+    set_version(&a.work, "1.3.1");
+    a.push("Back to 1.3.1");
+    let early = "changes/video.toml: \"Video books.\" is planned for 1.4.0, and this build is 1.3.1";
+    a.refused(&["deploy", "ios-friends", "main"], early);
 
     // Friends get it later: it went out in its own version, so 1.4.1 may carry it.
     a.note("late", &feature("Late work.", "version = \"1.4.0\""));
@@ -228,13 +311,18 @@ fn a_note_has_one_shape() {
         ("kind", "kind = \"chore\"\nnote = \"x\"\n".into(), "unknown variant `chore`"),
         ("empty", fix(""), "one line of text"),
         ("lines", fix("a\\nb"), "one line of text"),
-        ("long", fix(&"x".repeat(301)), "over 300 characters"),
+        ("block", "kind = \"fix\"\nnote = \"\"\"\na\nb\"\"\"\n".into(), "one line of text"),
+        ("separator", fix("a\u{2028}New"), "no invisible characters"),
+        ("reordered", fix("a\u{202e}b"), "no invisible characters"),
+        ("big", format!("{}# {}\n", fix("x"), "y".repeat(4096)), "is over 4096 bytes"),
+        ("long", fix(&"é".repeat(301)), "over 300 characters"),
         ("planned-fix", format!("{}version = \"1.3.0\"\n", fix("x")), "takes no `item` or `version`"),
         ("unplanned", feature("x", ""), "names its plan with one of"),
         ("both", feature("x", "item = \"a\"\nversion = \"1.3.0\""), "names its plan with one of"),
         ("no-catalog", feature("x", "item = \"a\""), "needs [concordance]"),
         ("platform", format!("{}platforms = [\"tv\"]\n", fix("x")), "names tv, which is not in [platforms]"),
         ("Upper", fix("x"), "is not a note"),
+        ("deeper/x", fix("x"), "is not a note"),
     ] {
         a.note(name, &text);
         a.push(name);
@@ -243,6 +331,74 @@ fn a_note_has_one_shape() {
         let v = edition(&a.work, &["verify"]);
         assert!(v.code == 1 && v.stdout.contains(&format!("ERROR changes/{name}.toml")), "{}", v.stdout);
         std::fs::remove_file(a.work.join(format!("changes/{name}.toml"))).expect("rm");
+    }
+    write(&a.work, "changes/README.md", "x");
+    a.push("Not a note");
+    a.refused(&["notes", "ios-internal"], "changes/README.md is not a note");
+    std::fs::remove_file(a.work.join("changes/README.md")).expect("rm");
+    std::fs::write(a.work.join("changes/latin.toml"), b"kind = \"fix\"\nnote = \"caf\xe9\"\n").expect("write");
+    a.push("Not UTF-8");
+    a.refused(&["notes", "ios-internal"], "changes/latin.toml is not UTF-8 text");
+    // The longest note, and an emoji that needs a joiner.
+    write(&a.work, "changes/latin.toml", &fix(&format!("{}\u{1f469}\u{200d}\u{1f4bb}", "é".repeat(297))));
+    a.push("Fine");
+    assert_eq!(edition(&a.work, &["notes", "ios-internal"]).code, 0);
+}
+
+#[test]
+fn what_a_channel_was_told_comes_from_the_ledger_alone() {
+    let a = app("notes-ledger", "");
+    a.note("search", &fix("Search keeps *your* <b>place</b>."));
+    a.note("tv", "kind = \"fix\"\nnote = \"Android only.\"\nplatforms = [\"android\"]\n");
+    a.push("Two fixes");
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    let first = git(&a.work, &["rev-parse", "HEAD"]);
+
+    // A clone that never had the shipped commit still knows what is new.
+    let url = format!("file://{}", a.work.parent().expect("root").join("origin.git").display());
+    let after = |msg: &str| {
+        a.push(msg);
+        let dir = tmp(&format!("notes-ledger-{}", msg.replace(' ', "-")));
+        git(&dir, &["clone", "-q", "--depth", "1", &url, "shallow"]);
+        dir.join("shallow")
+    };
+    a.note("covers", &fix("Covers load again."));
+    let shallow = after("one more");
+    assert_eq!(edition(&shallow, &["status", "--online"]).code, 0);
+    let log = edition(&shallow, &["changelog", "ios-internal"]);
+    assert!(log.stdout.contains("- Search keeps \\*your\\* \\<b\\>place\\</b\\>."), "{}", log.all());
+    assert_eq!(edition(&shallow, &["notes", "ios-internal"]).stdout.trim(), "Fixed\n• Covers load again.");
+    assert!(!edition(&shallow, &["notes", "ios-internal"]).all().contains(&first[..10]));
+
+    // A spent file cannot carry a new change, and its other channels keep it.
+    a.note("search", &fix("Search is fast."));
+    a.push("Reuse the file");
+    a.refused(&["deploy", "ios-internal", "main"], "was already told \"fix search: Search keeps");
+    assert_eq!(edition(&a.work, &["notes", "play-internal"]).code, 0);
+    a.note("search", &fix("Search keeps *your* <b>place</b>."));
+
+    // A note opened to another platform later is new there.
+    a.note("tv", "kind = \"fix\"\nnote = \"Android only.\"\n");
+    a.push("For everyone");
+    assert!(edition(&a.work, &["notes", "ios-internal"]).stdout.contains("Android only."));
+}
+
+#[test]
+fn a_platform_that_was_renamed_does_not_spoil_the_notes_that_are_out() {
+    let a = app("notes-renamed", "");
+    a.note("widget", "kind = \"fix\"\nnote = \"The widget fits.\"\nplatforms = [\"android\"]\n");
+    a.push("For Android");
+    assert_eq!(a.deploy("play-internal").code, 0);
+    let cfg = std::fs::read_to_string(a.work.join("edition.toml")).expect("config");
+    write(
+        &a.work,
+        "edition.toml",
+        &cfg.replace("[platforms.android]", "[platforms.droid]").replace("\"android\"", "\"droid\""),
+    );
+    a.push("Rename the platform");
+    for channel in ["play-internal", "ios-internal"] {
+        let out = edition(&a.work, &["notes", channel]);
+        assert_eq!((out.code, out.stdout.trim()), (0, "No changes to note in this build."), "{}", out.all());
     }
 }
 
@@ -256,6 +412,13 @@ fn notes_fit_the_store() {
     assert_eq!(a.deploy("play-internal").code, 0);
     let text = a.last().replace("build 1\n", "");
     assert!(text.chars().count() <= 500 && text.contains("• 04 ") && text.ends_with("And 7 more."), "{text}");
+    // A store may count an emoji as two.
+    for i in 0..4 {
+        a.note(&format!("e{i}"), &fix(&"\u{1f600}".repeat(100)));
+    }
+    a.push("Emoji");
+    let text = edition(&a.work, &["notes", "play-internal"]).stdout;
+    assert!(text.trim_end().ends_with("And 2 more.") && text.trim_end().encode_utf16().count() <= 500, "{text}");
     assert_eq!(a.deploy("ios-internal").code, 0);
     assert!(a.last().contains("• 11 "), "TestFlight has room for all: {}", a.last());
 }
@@ -282,9 +445,13 @@ fn main_may_carry_a_plain_version_when_the_app_says_so() {
 fn configurations_that_cannot_work_are_refused() {
     let base = "product = \"x\"\n";
     let registry =
-        "[channels.r]\ntier = \"staging\"\nkind = \"registry\"\ntarget = \"t\"\nrun = [\"true\", \"{notes}\"]\n";
+        "[channels.r]\ntier = \"staging\"\nkind = \"registry\"\ntarget = \"t\"\nrun = [\"true\"]\nenv = { N = \"{notes}\" }\n";
     for (i, (cfg, why)) in [
         (format!("{base}{registry}"), "{notes} needs `notes`"),
+        (
+            format!("{base}notes = \"n\"\n{}", registry.replace("[\"true\"]", "[\"ssh\", \"{notes}\"]")),
+            "it goes in `env`, never in a command",
+        ),
         (format!("{base}notes = \"../x\"\n"), "inside the repository"),
         (format!("{base}[lines]\ndev_suffix = \"a b\"\n"), "cannot be part of a version"),
         (format!("{base}notes = \"n\"\n[lines]\ndev_suffix = \"\"\n{registry}"), "a staging registry would use up"),

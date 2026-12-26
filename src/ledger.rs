@@ -44,6 +44,9 @@ pub struct Entry {
     pub command: Vec<String>,
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// The release notes this build told its channel, `KIND NAME: TEXT` each (see `notes`).
+    #[serde(default)]
+    pub notes: Vec<String>,
     /// `name=commit (tag)` for every pin the shipped commit carried.
     #[serde(default)]
     pub pins: Vec<String>,
@@ -181,6 +184,7 @@ pub fn render(e: &Entry) -> String {
     for (k, v) in [
         ("command", &e.command),
         ("evidence", &e.evidence),
+        ("notes", &e.notes),
         ("pins", &e.pins),
         ("steps", &e.steps),
         ("overrides", &e.overrides),
@@ -255,6 +259,7 @@ pub fn redacted(e: &Entry) -> Entry {
         approved_by: o(&e.approved_by),
         command: l(&e.command),
         evidence: l(&e.evidence),
+        notes: l(&e.notes),
         pins: l(&e.pins),
         steps: l(&e.steps),
         overrides: l(&e.overrides),
@@ -368,6 +373,7 @@ mod tests {
             approved_by: None,
             command: vec!["deploy.sh".into(), "release".into(), "abc".into()],
             evidence: vec!["check rust: exit 0".into(), "line\nbreak\\".into()],
+            notes: vec!["fix search: Search keeps \"your\" place.".into()],
             pins: vec![],
             steps: vec!["deploy: exit 0".into()],
             overrides: vec![],

@@ -344,7 +344,7 @@ impl Ctx {
         // Nothing that reaches the ledger may carry credentials from a URL.
         let r = crate::util::redact;
         let mut e = e.clone();
-        for v in [&mut e.command, &mut e.evidence, &mut e.steps, &mut e.pins, &mut e.overrides] {
+        for v in [&mut e.command, &mut e.evidence, &mut e.notes, &mut e.steps, &mut e.pins, &mut e.overrides] {
             for x in v.iter_mut() {
                 *x = r(x);
             }
@@ -865,7 +865,10 @@ pub fn bump(c: &Ctx, version: &str) -> Res {
         crate::say!("  [local] {} ({n} occurrence(s))", p.strip_prefix(&l.root).unwrap_or(p).display());
     }
     // A version commit is one somebody is making anyway, so the catalog catches up in it.
-    let uploads = crate::concordance::unrecorded(l, &c.store().load_local()?)?;
+    let uploads = match l.cfg.concordance {
+        Some(_) => crate::concordance::unrecorded(l, &c.store().load_local()?)?,
+        None => Vec::new(),
+    };
     for u in &uploads {
         crate::say!("  [local] record in Concordance: {}", u.what);
     }
@@ -935,7 +938,7 @@ pub fn notes(c: &Ctx, channel: &str) -> Res {
     match crate::notes::bundle(l, &c.git, &entries, channel, &head, &version) {
         Err(bad) => refuse(&bad),
         Ok(b) => {
-            crate::say!("{}", crate::notes::text(&b.new, "\u{2022}", crate::notes::limit(&ch.kind)));
+            crate::say!("{}", crate::notes::text(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)));
             if b.refused.is_empty() {
                 Ok(0)
             } else {
@@ -949,7 +952,7 @@ pub fn notes(c: &Ctx, channel: &str) -> Res {
 pub fn changelog(c: &Ctx, channel: &str) -> Res {
     known_channel(&c.l, channel)?;
     let view = c.view()?;
-    crate::say!("{}", crate::notes::changelog(&c.l, &c.git, &c.entries(Some(&view))?, channel)?.trim_end());
+    crate::say!("{}", crate::notes::changelog(&c.entries(Some(&view))?, channel).trim_end());
     Ok(0)
 }
 
@@ -1453,7 +1456,8 @@ fn expand_cmd(c: &Ctx, template: &[String], vals: &[(&str, &str)]) -> Result<(Ve
             Some(n) => {
                 let v = vals.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).unwrap_or("");
                 if v.is_empty() {
-                    return Err(format!("{{{n}}} has no value for this deploy"));
+                    let hint = if n == "build" { "; pass --build <label>" } else { "" };
+                    return Err(format!("{{{n}}} has no value for this deploy{hint}"));
                 }
                 argv.push(v.to_string());
                 shown.push(v.to_string());
@@ -1580,10 +1584,12 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
         Err(e) => return refuse(&[e]),
     };
     // A platform whose builds the ledger counts: a commit moving on from another channel
-    // keeps its build; anything else takes the next number, claimed before the upload.
+    // keeps its build; anything else takes the next number, claimed before the upload. A dev
+    // deploy leaves nothing on the ledger, so it cannot take a number: its label is --build's.
     let counted = ch.platform.as_deref().and_then(|p| Some((p, l.cfg.platforms.get(p)?.build_after?)));
     let mut claimed = None;
     let mut build = match counted {
+        Some(_) if dev => c.build.clone(),
         Some((p, after)) => {
             if c.build.is_some() {
                 problems.push(format!(
@@ -1655,8 +1661,8 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let brings = match crate::notes::bundle(l, &c.git, &entries, channel, &commit, &version_now) {
         Ok(b) => {
             // Dev takes any ref, so a feature that is not due is only pointed out there.
-            if dev { &mut verdict.notes } else { &mut problems }.extend(b.refused);
-            b.new
+            if dev { &mut verdict.notes } else { &mut problems }.extend(b.refused.iter().cloned());
+            b
         }
         Err(bad) => {
             problems.extend(bad);
@@ -1677,7 +1683,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let build_label = build.clone();
     let build = build.unwrap_or_default();
     let host = crate::config::target_host(&ch.target).unwrap_or_default();
-    let notes = crate::notes::text(&brings, "\u{2022}", crate::notes::limit(&ch.kind));
+    let notes = crate::notes::text(&brings.lines(), "\u{2022}", crate::notes::limit(&ch.kind));
     let vals: Vec<(&str, &str)> = vec![
         ("commit", &commit),
         ("version", &version),
@@ -1711,7 +1717,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     }
     if l.cfg.notes.is_some() {
         plan.fact("notes", &notes);
-        plan.remarks.push(format!("release notes, {} new to {channel}:", brings.len()));
+        plan.remarks.push(format!("release notes, {} new to {channel}:", brings.new.len()));
         plan.remarks.extend(notes.lines().map(|n| format!("  {n}")));
     }
     match ch.owner.as_ref() {
@@ -1783,7 +1789,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
                 steps.push(s);
             }
         }
-        if let (Some((p, _, n)), false) = (&claimed, dev) {
+        if let Some((p, _, n)) = &claimed {
             steps.push(Step::note(&format!(
                 "before anything runs, claim {p} build {n} on the {} branch (refused if another build took it)",
                 l.cfg.ledger_branch
@@ -1869,16 +1875,15 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     e.approved_by = c.approved_by.clone();
     e.evidence = gate_evidence;
     e.pins = pin_text;
-    if !brings.is_empty() {
-        e.evidence.push(format!("notes: {}", brings.keys().cloned().collect::<Vec<_>>().join(", ")));
-    }
+    e.notes = brings.told();
     let claim = claimed.map(|(platform, after, build)| {
         let mut entry = e.clone();
         entry.id = format!("{}/claim-build/{channel}/{}", e.at, short(&commit));
         entry.action = "claim-build".into();
         entry.result = "ok".into();
-        entry.evidence.clear();
-        entry.pins.clear();
+        // It says a number is taken, not that a channel got anything.
+        (entry.channel, entry.tier, entry.target) = (None, None, None);
+        (entry.evidence, entry.notes, entry.pins) = Default::default();
         Claim { platform, after, build, entry }
     });
     c.run_claiming(&plan, vec![Record { index: run_index, entry: e }], &[], claim)

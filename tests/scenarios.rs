@@ -595,7 +595,7 @@ fn concordance_builds_must_match_the_ledger() {
     assert!(v.stdout.contains("1 upload(s) on the ledger are not in the Concordance catalog yet"), "{}", v.stdout);
     assert!(!v.stdout.contains("the ledger says"), "{}", v.stdout);
     let tip = git(&work, &["rev-parse", "--short=10", "HEAD"]);
-    write(&work, "spec/app/tracker/log.jsonl", &format!("{{\"key\":\"edition:testflight-internal:{tip}:42\"}}\n"));
+    write(&work, "spec/app/tracker/log.jsonl", &format!("{{\"key\": \"edition:testflight-internal:{tip}:42\"}}\n"));
     let v = edition(&work, &["verify"]);
     assert!(v.stdout.contains("Concordance 0.6.0 says ios build 41, the ledger says 42"), "{}", v.stdout);
 }

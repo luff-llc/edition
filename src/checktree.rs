@@ -149,8 +149,7 @@ fn check_leads_inside(dir: &Path, path: &str) -> Result<(), String> {
             Ok(m) if m.file_type().is_symlink() => {
                 links += 1;
                 if links > MAX_LINKS {
-                    // A loop, or too long a chain: nothing can be opened through it.
-                    return Ok(());
+                    return Err(format!("the link {path} passes through more than {MAX_LINKS} links, or a loop"));
                 }
                 let target = std::fs::read_link(&full).map_err(|e| format!("{path}: {e}"))?;
                 at.pop();
@@ -478,8 +477,8 @@ fn write_tree(git: &Git, dir: &Path, tree: &Tree, limits: &Limits) -> Result<(),
 
 impl Materialised {
     /// Makes git work in the tree, with the history of `commit` and nothing else: a private
-    /// repository beside the tree that borrows the clone's objects, holds none of its
-    /// configuration, hooks, branches or remotes, and has HEAD at `commit` and the given
+    /// repository beside the tree with a copy of the objects those reach, none of the clone's
+    /// configuration, hooks, branches or remotes, and HEAD at `commit` and the given
     /// tags. What the check writes there goes with the tree. Call it after `verify`: it adds
     /// the `.git` file that points at the repository.
     pub fn add_history(&self, git: &Git, commit: &str, tags: &str) -> Result<(), String> {
@@ -498,7 +497,13 @@ impl Materialised {
             }
             std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
         };
-        write("objects/info/alternates", &format!("{}\n", path("objects")?.display()))?;
+        // Its own pack of what the commit and its tags reach, so nothing else in the clone
+        // (other branches, stashes, dropped commits) can be read from it.
+        let mut clone = git.clone();
+        clone.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+        let tips: String = tags.lines().filter_map(|l| Some(format!("{}\n", l.split_once(' ')?.0))).collect();
+        let pack = store.join("objects/pack/pack").display().to_string();
+        clone.run_input(&["pack-objects", "-q", "--revs", &pack], &format!("{commit}\n{tips}"))?;
         // A shallow clone's history ends where the clone's does.
         if let Ok(shallow) = path("shallow") {
             write("shallow", &std::fs::read_to_string(&shallow).map_err(|e| e.to_string())?)?;

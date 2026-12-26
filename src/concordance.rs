@@ -181,6 +181,12 @@ pub fn unrecorded(l: &Loaded, entries: &[crate::ledger::Entry]) -> Result<Vec<Up
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
+    let mut recorded = std::collections::HashSet::new();
+    for (i, line) in log.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+        let event: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+        recorded.extend(event["key"].as_str().map(str::to_string));
+    }
     let mut out: Vec<Upload> = Vec::new();
     for e in entries.iter().filter(|e| e.shipped()) {
         let (Some(platform), Some(build), Some(version)) = (&e.platform, &e.build, &e.version) else { continue };
@@ -188,7 +194,7 @@ pub fn unrecorded(l: &Loaded, entries: &[crate::ledger::Entry]) -> Result<Vec<Up
         let Some(release) = release_id(l, &base) else { continue };
         let platform = l.cfg.platforms.get(platform).and_then(|p| p.concordance.clone()).unwrap_or(platform.clone());
         let key = upload_key(e);
-        if log.contains(&format!("\"key\":\"{key}\"")) || out.iter().any(|u| u.key == key) {
+        if !recorded.insert(key.clone()) {
             continue;
         }
         let what = format!("{release} {platform} build {build} ({})", crate::util::short(&e.commit));

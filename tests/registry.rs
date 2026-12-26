@@ -381,11 +381,40 @@ fn a_link_that_climbs_and_stays_inside_is_written() {
     let (_, ran) = dry_then_apply(&p, &["deploy", "npm", "v0.6.0"], &|_| {});
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(!deployed(&p).is_empty());
+    assert!(p.read("checks.txt").contains("./.agents/skills/x"), "{}", p.read("checks.txt"));
+}
+
+#[test]
+fn links_are_followed_through_other_links() {
+    // `up` is a link to a directory two levels down, so `up/../../..` climbs out of the tree
+    // although its text alone stays inside.
+    for (name, target, why) in [
+        ("tree-chain-out", "up/../../../x", Some("leads outside the tree")),
+        ("tree-chain-in", "up/../../x", None),
+        ("tree-chain-loop", "way", Some("or a loop")),
+    ] {
+        let p = plain(name);
+        let file = p.blob("x");
+        let deep = p.git_in(&["mktree"], &format!("100644 blob {file}\tfile\n"));
+        let a = p.git_in(&["mktree"], &format!("040000 tree {deep}\tb\n"));
+        let (up, way) = (p.blob("a/b"), p.blob(target));
+        p.retag_with(&[
+            format!("040000 tree {a}\ta"),
+            format!("120000 blob {up}\tup"),
+            format!("120000 blob {way}\tway"),
+        ]);
+        let (_, ran) = dry_then_apply(&p, &["deploy", "npm", "v0.6.0"], &|_| {});
+        match why {
+            None => assert_eq!(ran.code, 0, "{name}: {}", ran.all()),
+            Some(why) => assert!(ran.code != 0 && ran.stderr.contains(why), "{name}: {}", ran.all()),
+        }
+        assert_eq!(deployed(&p).is_empty(), why.is_some(), "{name}");
+    }
 }
 
 #[test]
 fn a_check_with_history_sees_its_commits_and_tags_and_nothing_else() {
-    let script = "#!/bin/sh\n{ git rev-parse HEAD; git log --format=%s; git tag; git for-each-ref --format='%(refname)' refs/heads refs/remotes; git remote; git status --porcelain; } > \"$1/history.txt\" 2>&1\ngit commit -q --allow-empty -m Mine\n";
+    let script = "#!/bin/sh\n{ git rev-parse HEAD; git log --format=%s; git tag; git cat-file --batch-all-objects --batch-check > \"$1/objects.txt\"; ls .git/objects/info 2>/dev/null; git for-each-ref --format='%(refname)' refs/heads refs/remotes; git remote; git status --porcelain; } > \"$1/history.txt\" 2>&1\ngit commit -q --allow-empty -m Mine\n";
     let p = registry("tree-history", "", "", &|work| {
         executable(work, "scripts/which.sh", script);
         let cfg = std::fs::read_to_string(work.join("edition.toml")).expect("config");
@@ -403,6 +432,10 @@ fn a_check_with_history_sees_its_commits_and_tags_and_nothing_else() {
     assert!(seen.contains("Start\n") && seen.contains("\nv0.6.0"), "{seen}");
     assert!(!seen.contains("ater") && !seen.contains("refs/") && !seen.contains("origin"), "{seen}");
     assert!(seen.trim_end().ends_with("v0.6.0"), "a clean tree, no branches, no remotes: {seen}");
+    let objects = p.read("objects.txt");
+    let id = |r: &str| git(&p.work, &["rev-parse", r]);
+    assert!(objects.contains(&id("v0.6.0")) && objects.contains(&id("v0.6.0^{tree}")), "{objects}");
+    assert!(!objects.contains(&id("later")), "a commit of another branch can be read: {objects}");
     // What a check commits goes with its copy.
     assert!(!git(&p.work, &["log", "--all", "--format=%s"]).contains("Mine"));
     assert!(p.check_entries().is_empty());
