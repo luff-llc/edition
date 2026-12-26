@@ -82,7 +82,7 @@ edition hotfix finish 0.5.3            # one plan: tag, publish, open the forwar
 edition forward                        # pull requests: release/* -> main
 
 edition hooks install --apply          # pre-push: content check, versions, pins
-edition notes testflight-internal      # what the next build brings its testers; run it on a pull request
+edition notes                          # what the next build brings each channel; run it on a pull request
 edition changelog testflight-internal  # every build and its notes, as Markdown
 edition record --apply                 # uploads into the Concordance catalog (bump does it too)
 edition ledger --channel staging-home

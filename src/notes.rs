@@ -52,7 +52,7 @@ pub struct Note {
     pub platforms: Option<Vec<String>>,
 }
 
-/// The longest a note may be, in characters.
+/// The longest a note may be, in UTF-16 units: one alone fits the smallest store limit.
 pub const MAX_NOTE: usize = 300;
 
 /// The largest a note's file may be, in bytes.
@@ -96,8 +96,8 @@ impl Note {
         if n.note.trim().is_empty() || n.note.trim() != n.note || n.note.chars().any(hidden) {
             return Err("`note` is one line of text, with no spaces around it and no invisible characters".into());
         }
-        if n.note.chars().count() > MAX_NOTE {
-            return Err(format!("`note` is over {MAX_NOTE} characters"));
+        if n.note.encode_utf16().count() > MAX_NOTE {
+            return Err(format!("`note` is over {MAX_NOTE} characters (an emoji counts as two or more)"));
         }
         if crate::util::redact(&n.note) != n.note {
             return Err("`note` holds a link with a login or a query, which the ledger never keeps".into());
@@ -352,40 +352,66 @@ pub fn bundle(
     }
     let one = |e: String| vec![e];
     let base = |v: &str| Version::parse(v).map(|v| v.base());
+    let suffix = Some(l.cfg.lines.dev_suffix.as_str()).filter(|s| !s.is_empty());
+    let unnamed = |v: &str| Version::parse(v).is_ok_and(|v| v.pre.is_some() && v.pre.as_deref() == suffix);
     // The version of an entry that counts as a release: a dev build is none, should one
     // ever be on the ledger.
     let release = |e: &Entry| -> Option<Version> {
         e.version.as_deref().filter(|_| e.tier.as_deref() != Some("dev")).and_then(|v| base(v).ok())
     };
-    let versions: Vec<Version> = entries.iter().filter(|e| e.shipped()).filter_map(release).collect();
+    let shipped = || entries.iter().filter(|e| e.shipped());
+    // What main ships under its development suffix is no version yet.
+    let versions: Vec<Version> =
+        shipped().filter(|e| !e.version.as_deref().is_some_and(unnamed)).filter_map(release).collect();
     // The versions a feature went out in.
     let out_in = |name: &str| -> Vec<Version> {
         let told = out.get(name).into_iter().flatten();
         told.filter(|(_, kind, _)| *kind == Kind::Feature).filter_map(|(e, _, _)| release(e)).collect()
     };
-    // A version is opened by the first build of an X.Y.0 above all that went out before.
-    // One that is out may be put back, a first release has nothing before it to patch, and
-    // main under its development suffix is no version yet.
-    let suffix = Some(l.cfg.lines.dev_suffix.as_str()).filter(|s| !s.is_empty());
-    let opens = !versions.is_empty()
-        && Version::parse(version).is_ok_and(|v| {
-            v.patch == 0 && (v.pre.is_none() || v.pre.as_deref() != suffix) && versions.iter().all(|o| *o < v.base())
-        });
+    let here = || shipped().filter(|e| e.channel.as_deref() == Some(channel));
+    // A commit this channel had may always be put back: what is in it cannot be changed.
     let mut refused = Vec::new();
+    if here().any(|e| e.commit == commit) {
+        return Ok(Bundle { new, refused, reworded });
+    }
+    // Every build of X.Y.0 needs a feature of that version in it, not only the first. A
+    // first release has nothing before it to be a patch of, and a release tag older than what
+    // a prod channel has had is one being put back.
+    let older_release = |b: &Version| {
+        l.cfg.channels.get(channel).is_some_and(|c| c.tier == crate::config::Tier::Prod)
+            && here().filter_map(release).any(|v| v > *b)
+    };
+    let opens = !unnamed(version)
+        && base(version).is_ok_and(|b| b.patch == 0 && versions.iter().any(|v| *v < b) && !older_release(&b));
     if opens || !features.is_empty() {
         let build = base(version).map_err(|e| one(format!("features need a build version: {e}")))?;
+        let is_out = |name: &str| out_in(name).iter().any(|v| *v <= build);
         let releases = if features.values().any(|n| n.item.is_some()) {
-            crate::concordance::releases(l).map_err(one)?
+            match crate::concordance::releases(l) {
+                Ok(r) => r,
+                // It decides about a feature that is not out. For the others it could only say
+                // that one was put off since, which is no reason to hold up a fix.
+                Err(e) if opens || features.iter().any(|(name, n)| n.item.is_some() && !is_out(name)) => {
+                    return Err(one(e))
+                }
+                Err(e) => {
+                    crate::warn!("edition: features that are out were not checked against Concordance: {e}");
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
         let planned = |n: &Note| n.kind == Kind::Feature && n.planned_for(l, &releases, &build.to_string());
         // Whether what the file says now is due by this build. Concordance lists its latest
         // releases only, so an item in none of them was carried by an older one.
-        let due = |n: &Note| match (&n.item, &n.version) {
+        let due = |name: &str, n: &Note| match (&n.item, &n.version) {
             (Some(item), _) => {
                 !releases.iter().any(|r| r.carries.iter().any(|c| c.id == *item))
-                    || versions.iter().any(|v| *v <= build && n.planned_for(l, &releases, &v.to_string()))
+                    || versions
+                        .iter()
+                        .chain(&out_in(name))
+                        .any(|v| *v <= build && n.planned_for(l, &releases, &v.to_string()))
             }
             (None, Some(v)) => base(v).is_ok_and(|v| v <= build),
             (None, None) => true,
@@ -394,17 +420,16 @@ pub fn bundle(
         // feature is no surprise in this build. The gate looks at all the build carries, so
         // an earlier version is refused even where its channel already has the feature.
         for (name, n) in features.iter().filter(|(_, n)| n.is_for(platform)) {
-            let went_out = out_in(name);
-            if planned(n) || (due(n) && went_out.iter().any(|v| *v <= build)) {
+            if planned(n) || (due(name, n) && is_out(name)) {
                 continue;
             }
-            let plan = match (n.kind, went_out.iter().min()) {
-                (Kind::Feature, _) => format!("is planned {}", n.plan(&releases)),
-                (_, Some(v)) => format!("went out as a feature of {v}"),
+            let (plan, instead) = match (n.kind, out_in(name).iter().min()) {
+                (Kind::Feature, _) => (format!("is planned {}", n.plan(&releases)), "change its plan"),
+                (_, Some(v)) => (format!("went out as a feature of {v}"), "ship that version"),
                 (_, None) => continue,
             };
             refused.push(format!(
-                "{dir}/{name}.toml: \"{}\" {plan}, and this build is {build}; take it out of this build or change its plan",
+                "{dir}/{name}.toml: \"{}\" {plan}, and this build is {build}; take it out of this build or {instead}",
                 n.note
             ));
         }
@@ -469,16 +494,17 @@ fn markdown(text: &str) -> String {
     })
 }
 
-/// The reason in a `Note: none, WHY` line. A word that only starts with "none" is no reason,
-/// and neither is "none" alone.
+/// The reason in a `Note: none, WHY` line, with a comma, a dash or the like between the two.
 fn no_note(line: &str) -> Option<&str> {
     let after = |s: &'_ str, word: &str| s.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
     let line = line.trim();
     let rest = after(line, "note:").then(|| line["note:".len()..].trim_start())?;
     let rest = after(rest, "none").then(|| &rest["none".len()..])?;
-    let parted = rest.starts_with(|c: char| c.is_whitespace() || ",;:.(\u{2013}\u{2014}".contains(c));
-    let why = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
-    (parted && !why.is_empty()).then_some(why)
+    let why = rest.trim_start();
+    let spaced = why.len() < rest.len();
+    let parted = why.starts_with([',', ';', ':', '.', '(', '\u{2013}', '\u{2014}']) || (spaced && why.starts_with('-'));
+    let why = why.trim_start_matches(|c: char| !c.is_alphanumeric());
+    (parted && !why.is_empty() && why != "WHY").then_some(why)
 }
 
 /// Whether the change from where it left `base` to HEAD says what it brings: a new note, or

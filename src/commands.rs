@@ -926,11 +926,14 @@ pub fn record_uploads(c: &Ctx) -> Res {
 
 // ---------------------------------------------------------------- notes
 
-/// What the next build of HEAD would bring to a channel: the text its command gets, and
-/// every reason the notes would refuse it. Run it on a pull request to learn that early.
-pub fn notes(c: &Ctx, channel: &str) -> Res {
+/// What the next build of HEAD would bring to a channel (to each, when none is named): the
+/// text its command gets, and every reason the notes would refuse it. Run it on a pull
+/// request to learn that early.
+pub fn notes(c: &Ctx, channel: Option<&str>) -> Res {
     let l = &c.l;
-    let ch = known_channel(l, channel)?;
+    if let Some(name) = channel {
+        known_channel(l, name)?;
+    }
     if l.cfg.notes.is_none() {
         return refuse(&["set `notes`, the folder of release notes, in edition.toml first".into()]);
     }
@@ -938,17 +941,35 @@ pub fn notes(c: &Ctx, channel: &str) -> Res {
     let entries = c.entries(Some(&view))?;
     let Some(head) = c.git.resolve("HEAD") else { return refuse(&["there is no commit yet".into()]) };
     let version = policy::agreed_version(l, &c.git, Some(&head))?.unwrap_or_default();
-    match crate::notes::bundle(l, &c.git, &entries, channel, &head, &version) {
-        Err(bad) => refuse(&bad),
-        Ok(b) => {
-            crate::say!("{}", crate::notes::fit(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)).0);
-            let refused = [b.refused, b.reworded].concat();
-            if refused.is_empty() {
-                Ok(0)
-            } else {
-                refuse(&refused)
+    let mut problems: Vec<String> = Vec::new();
+    for (name, ch) in l.cfg.channels.iter().filter(|(n, ch)| match channel {
+        Some(one) => *n == one,
+        None => ch.tier != Tier::Dev,
+    }) {
+        let found = match crate::notes::bundle(l, &c.git, &entries, name, &head, &version) {
+            Err(bad) => bad,
+            Ok(b) => {
+                if channel.is_none() {
+                    crate::say!("{name}:");
+                }
+                crate::say!("{}", crate::notes::fit(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)).0);
+                if channel.is_none() {
+                    crate::say!();
+                }
+                [b.refused, b.reworded].concat()
+            }
+        };
+        // Most reasons hold for every channel; each is said once.
+        for p in found {
+            if !problems.contains(&p) {
+                problems.push(p);
             }
         }
+    }
+    if problems.is_empty() {
+        Ok(0)
+    } else {
+        refuse(&problems)
     }
 }
 

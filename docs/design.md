@@ -478,7 +478,7 @@ binds it.
 A file is one change, known by its name. A channel that was told about it is not told again:
 not when the file is reworded, when a fix is taken out and landed again, or when the store
 rejected the build. Renaming the file tells it again. Notes the store's limit left out ("And
-3 more.") come with the next build, except features, which count as out with the build.
+3 more.") come with the next build, by kind and then by name like the rest, except features, which count as out with the build.
 `edition notes` refuses other words in a file its channel was told about; a deploy only
 points them out, because a tag cannot be edited. A feature that is out and then renamed
 counts as a new one, so it needs a plan for the version it is in.
@@ -486,17 +486,22 @@ counts as a new one, so it needs a plan for the version it is in.
 A feature names its plan: a Concordance `item`, which the release for the build's version
 must carry, or a `version`. In any other version's build it is refused, unless it already
 went out in that version or an earlier one and is not planned for a later one since. `edition notes <channel>` applies
-the same rules to HEAD, for a pull request. The gate reads what the note says: a feature
+the same rules to HEAD, for a pull request; without a channel it does so for every one, which
+is what a pull request should run, since a reworded note is refused only where it was told. The gate reads what the note says: a feature
 called a fix is for the reviewer of the pull request to catch.
 
-Fixes and small improvements go out as patches. The build that opens `X.Y.0`, a candidate
-included, is refused while the folder has no new feature planned for it. That is the first
-build above every version on the ledger: a first release, a rollback and `main` under its
-development suffix are not held. The version may go down between builds (test
+Fixes and small improvements go out as patches. Every build of `X.Y.0`, a candidate included,
+is refused unless its folder has a feature planned for it that did not go out in an earlier
+version. Not held are a first release, `main` under its development suffix, a commit its
+channel already had, and on a prod channel a release older than one it has had. If
+Concordance cannot be read, a patch whose features are all out goes ahead.
+
+The version may go down between builds (test
 builds of 1.4.0, then 1.3.2 with fixes for everyone): the build number still goes up, and
 the 1.3.2 build is refused if a 1.4.0 feature is still in it.
 
-`edition noted <base>` is the check for a pull request, run with its base fetched: it fails
+`edition noted <base>` is the check for a pull request, run with its base and the
+history between them fetched: it fails
 unless the change adds a note, or the message of its last commit has a line
 `Note: none, WHY`.
 

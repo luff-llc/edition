@@ -242,6 +242,10 @@ fn a_claim_alone_puts_nothing_on_a_channel() {
     let status = edition(&a.work, &["status"]).stdout;
     let row = status.lines().find(|l| l.trim().starts_with("ios-internal")).expect("a row");
     assert!(row.contains("nothing recorded") && !status.contains("(79)"), "{status}");
+    // Nothing went out, so 1.4.0 would still be the first release.
+    set_version(&a.work, "1.4.0");
+    a.push("1.4.0");
+    assert_eq!(edition(&a.work, &["notes"]).code, 0);
     a.refused(&["promote", "ios-internal", "ios-friends"], "the ledger records nothing on ios-internal");
     assert!(!edition(&a.work, &["changelog", "ios-internal"]).stdout.contains("79"));
 }
@@ -350,13 +354,69 @@ fn a_new_minor_version_waits_for_its_feature() {
     set_version(&a.work, "1.5.0");
     a.push("An old feature under a new plan");
     a.refused(&["deploy", "ios-internal", "main"], "1.5.0 opens a new version");
-    // A version that is out, or is behind one that is, may be put back without one.
+    // Without its feature 1.4.0 is held again, though builds of it went out.
     std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
-    for old in ["1.4.0", "1.3.0", "1.2.0"] {
-        set_version(&a.work, old);
-        a.push(old);
-        assert_eq!(a.deploy("ios-friends").code, 0);
+    set_version(&a.work, "1.4.0");
+    a.push("1.4.0 without its feature");
+    a.refused(&["deploy", "ios-internal", "main"], why);
+    a.refused(&["deploy", "ios-friends", "main"], why);
+}
+
+#[test]
+fn a_release_can_be_put_back() {
+    let prod = "\n[channels.store]\ntier = \"prod\"\nkind = \"testflight\"\ntarget = \"store\"\nrun = [\"true\"]\n";
+    let a = app("put-back", prod);
+    let release = |version: &str| {
+        set_version(&a.work, version);
+        a.push(version);
+        let line = version.rsplit_once('.').expect("a version").0;
+        git(&a.work, &["push", "-q", "-f", "origin", &format!("main:refs/heads/release/{line}")]);
+        git(&a.work, &["tag", "-a", &format!("v{version}"), "-m", version]);
+        git(&a.work, &["push", "-q", "origin", &format!("v{version}")]);
+    };
+    let store = |version: &str| edition(&a.work, &["deploy", "store", &format!("v{version}")]);
+    release("1.2.0");
+    release("1.3.4");
+    release("1.4.0");
+    release("1.4.1");
+    assert_eq!(apply(&a.work, &["deploy", "store", "v1.3.4"]).code, 0);
+    // 1.4.0 is new to the store and has no feature.
+    a.refused(&["deploy", "store", "v1.4.0"], "1.4.0 opens a new version");
+    assert_eq!(apply(&a.work, &["deploy", "store", "v1.4.1"]).code, 0);
+    // Now it is older than what the store has, like 1.2.0, which the ledger never saw.
+    for old in ["1.4.0", "1.2.0"] {
+        let out = store(old);
+        assert_eq!(out.code, 0, "{}", out.all());
     }
+}
+
+#[test]
+fn a_commit_a_channel_had_may_go_there_again() {
+    use edition::{git::Git, ledger::Entry, ledger_store::Store};
+    let a = app("same-commit", "");
+    set_version(&a.work, "1.4.0");
+    a.push("1.4.0 from before the rule");
+    let url = a.work.parent().expect("root").join("origin.git").display().to_string();
+    let git_in = Git::new(&a.work);
+    let had = |id: &str, version: &str, commit: String| Entry {
+        id: id.into(),
+        action: "deploy".into(),
+        result: "ok".into(),
+        channel: Some("ios-internal".into()),
+        tier: Some("staging".into()),
+        version: Some(version.into()),
+        commit,
+        ..Default::default()
+    };
+    let add = |e: Entry| Store::new(&git_in, "edition/ledger").append(&url, &url, &e).expect("append");
+    add(had("old", "1.3.1", "a".repeat(40)));
+    add(had("other", "1.4.0", "b".repeat(40)));
+    a.refused(&["deploy", "ios-internal", "main"], "1.4.0 opens a new version");
+    add(had("same", "1.4.0", git(&a.work, &["rev-parse", "HEAD"])));
+    let out = edition(&a.work, &["deploy", "ios-internal", "main"]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    // Another channel never had it.
+    a.refused(&["deploy", "ios-friends", "main"], "1.4.0 opens a new version");
 }
 
 #[test]
@@ -368,6 +428,18 @@ fn main_under_its_suffix_opens_nothing_yet() {
     commit_all(&work, "Next");
     git(&work, &["push", "-q", "origin", "main"]);
     assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+    // And its builds are not 0.7.0 being out.
+    line_with_version(&work, "0.7", "0.7.0");
+    git(&work, &["tag", "-a", "v0.7.0", "-m", "0.7.0", "origin/release/0.7"]);
+    git(&work, &["push", "-q", "origin", "v0.7.0"]);
+    // Only builds under the suffix went out, so this is still the first release.
+    assert_eq!(edition(&work, &["deploy", "store-review", "v0.7.0"]).code, 0);
+    line_with_version(&work, "0.6", "0.6.1");
+    git(&work, &["tag", "-a", "v0.6.1", "-m", "0.6.1", "origin/release/0.6"]);
+    git(&work, &["push", "-q", "origin", "v0.6.1"]);
+    assert_eq!(apply(&work, &["deploy", "store-review", "v0.6.1"]).code, 0);
+    let out = edition(&work, &["deploy", "store-review", "v0.7.0"]);
+    assert!(out.code == 1 && out.stderr.contains("0.7.0 opens a new version"), "{}", out.all());
 }
 
 #[test]
@@ -426,8 +498,16 @@ fn a_change_brings_a_note_or_says_why_not() {
     let head = || git(&a.work, &["rev-parse", "HEAD"]);
     let commit = |msg: &str| git(&a.work, &["commit", "-q", "--allow-empty", "-m", msg]);
     let base = head();
-    for silent in ["", "Note: none", "Note: nonesuch thing", "Note: none-such thing", "Note: none, ", "A Note: none, x"]
-    {
+    for silent in [
+        "",
+        "Note: none",
+        "Note: nonesuch thing",
+        "Note: none-such thing",
+        "Note: none, ",
+        "A Note: none, x",
+        "Note: none such thing",
+        "Note: none, WHY",
+    ] {
         commit(&format!("Tidy up\n\n{silent}"));
         a.refused(&["noted", &base], missing);
     }
@@ -548,8 +628,19 @@ fn concordance_says_which_version_a_feature_is_planned_for() {
         let from = script.find("'{").expect("json");
         write(&bins, "concordance", &format!("{}'{{\"releases\":[{releases}]}}' > \"$out\"\n", &script[..from]));
     };
+    let answers = std::fs::read_to_string(&bin).expect("script");
     list("");
     assert_eq!(edition(&a.work, &["deploy", "ios-friends", "main"]).code, 0);
+    // One it cannot be asked about is as it was when it went out; a new one waits.
+    write(&bins, "concordance", "#!/bin/sh\nexit 1\n");
+    let blind = edition(&a.work, &["deploy", "ios-friends", "main"]);
+    assert!(blind.code == 0 && blind.stderr.contains("were not checked against Concordance"), "{}", blind.all());
+    a.note("video", &feature("Video books.", "item = \"player.video\""));
+    a.push("A new one");
+    a.refused(&["deploy", "ios-friends", "main"], "concordance track failed");
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    a.push("Without it");
+    write(&bins, "concordance", &answers);
     list("{\"id\":\"1.4.0\",\"state\":\"idea\",\"carries\":[{\"id\":\"player.speed\"}]}");
     a.refused(&["deploy", "ios-friends", "main"], "is planned for 1.4.0 (player.speed, per Concordance)");
 }
@@ -568,6 +659,7 @@ fn a_note_has_one_shape() {
         ("reordered", fix("a\u{202e}b"), "no invisible characters"),
         ("big", format!("{}# {}\n", fix("x"), "y".repeat(4096)), "is over 4096 bytes"),
         ("long", fix(&"é".repeat(301)), "over 300 characters"),
+        ("wide", fix(&"\u{1f600}".repeat(151)), "over 300 characters"),
         ("planned-fix", format!("{}version = \"1.3.1\"\n", fix("x")), "takes no `item` or `version`"),
         ("unplanned", feature("x", ""), "names its plan with one of"),
         ("both", feature("x", "item = \"a\"\nversion = \"1.3.1\""), "names its plan with one of"),
@@ -600,7 +692,7 @@ fn a_note_has_one_shape() {
     a.push("Not UTF-8");
     a.refused(&["notes", "ios-internal"], "changes/latin.toml is not UTF-8 text");
     // The longest note, and an emoji that needs a joiner.
-    write(&a.work, "changes/latin.toml", &fix(&format!("{}\u{1f469}\u{200d}\u{1f4bb}", "é".repeat(297))));
+    write(&a.work, "changes/latin.toml", &fix(&format!("{}\u{1f469}\u{200d}\u{1f4bb}", "é".repeat(295))));
     a.push("Fine");
     assert_eq!(edition(&a.work, &["notes", "ios-internal"]).code, 0);
 }
@@ -635,6 +727,8 @@ fn what_a_channel_was_told_comes_from_the_ledger_alone() {
     a.note("search", &fix("Search holds your place."));
     a.push("Reword");
     a.refused(&["notes", "ios-internal"], "was already told \"Search keeps");
+    // Without a channel it asks for all of them, and one that was told is enough.
+    a.refused(&["notes"], "ios-internal was already told \"Search keeps");
     let dry = edition(&a.work, &["deploy", "ios-internal", "main"]);
     assert!(dry.stdout.contains("will not be told the new words; rename the file"), "{}", dry.all());
     assert_eq!(a.deploy("ios-internal").code, 0);
