@@ -152,13 +152,15 @@ impl Note {
         }
     }
 
-    /// Whether this feature is planned for `base` (`X.Y.Z`).
-    fn planned_for(&self, l: &Loaded, releases: &[Release], base: &str) -> bool {
+    /// Whether this feature is planned for a version that `fits`.
+    fn planned_for(&self, l: &Loaded, releases: &[Release], fits: impl Fn(&Version) -> bool) -> bool {
         match (&self.item, &self.version) {
-            (Some(item), _) => crate::concordance::release_id(l, base)
-                .and_then(|id| releases.iter().find(|r| r.id == id))
-                .is_some_and(|r| r.carries.iter().any(|c| c.id == *item)),
-            (None, Some(v)) => Version::parse(v).is_ok_and(|v| v.to_string() == base),
+            (Some(item), _) => releases
+                .iter()
+                .filter(|r| r.carries.iter().any(|c| c.id == *item))
+                .filter_map(|r| crate::concordance::release_version(l, &r.id))
+                .any(|v| fits(&v)),
+            (None, Some(v)) => Version::parse(v).is_ok_and(|v| fits(&v)),
             (None, None) => true,
         }
     }
@@ -363,12 +365,19 @@ pub fn bundle(
     // What main ships under its development suffix is no version yet.
     let named_release = |e: &Entry| release(e).filter(|_| !e.version.as_deref().is_some_and(unnamed));
     let before_edition = l.cfg.lines.released.as_deref().and_then(|v| base(v).ok());
-    let versions: Vec<Version> = shipped().filter_map(named_release).chain(before_edition).collect();
-    let tier = l.cfg.channels.get(channel).map(|c| c.tier);
-    let prod = tier == Some(Tier::Prod);
-    // Whether an entry's readers are at least the ones this channel has.
+    let ch = l.cfg.channels.get(channel);
+    let prod = ch.is_some_and(|c| c.tier == Tier::Prod);
+    // Whether an entry's readers are at least the ones this channel has, on any platform.
     let as_public =
         |e: &Entry| e.tier.as_deref() == Some(Tier::Prod.name()) || (!prod && e.tier.as_deref() != Some("dev"));
+    // A channel that names no platform is for all of them.
+    let same_platform = |e: &Entry| {
+        let known = e.channel.as_deref().and_then(|c| l.cfg.channels.get(c));
+        let theirs = known.map_or(e.platform.as_deref(), |c| c.platform.as_deref());
+        platform.is_none() || theirs.is_none() || theirs == platform
+    };
+    // Whether what an entry put out is no news to this channel's readers.
+    let reached = |e: &Entry| as_public(e) && same_platform(e);
     // The versions a feature went out in.
     let out_in = |name: &str| -> Vec<Version> {
         let told = out.get(name).into_iter().flatten();
@@ -381,20 +390,37 @@ pub fn bundle(
         return Ok(Bundle { new, refused, reworded });
     }
     // A new X.Y is there for a feature. Every build of X.Y.0 needs one planned for it, and so
-    // does a later patch when no build of that X.Y came before it: leaving out X.Y.0 is no way
-    // around. A first release has nothing before it to be a patch of.
-    let new_line = |b: &Version| {
-        versions.iter().any(|v| v < b) && (b.patch == 0 || !versions.iter().any(|v| v.line() == b.line() && v < b))
+    // does a later patch when these readers had no build of that X.Y before it: neither leaving
+    // out X.Y.0 nor giving it to testers alone is a way around. A first release has nothing
+    // before it to be a patch of.
+    let earlier = |b: &Version, among: &dyn Fn(&Entry) -> bool, fits: &dyn Fn(&Version) -> bool| {
+        let had = shipped().filter(|e| among(e)).filter_map(named_release).chain(before_edition.clone());
+        had.into_iter().any(|v| v < *b && fits(&v))
     };
-    // A tag cannot be edited, so one that is put back is not held: what channels at least as
-    // public had, or a release older than a final one this prod channel had.
+    let new_line = |b: &Version| {
+        earlier(b, &same_platform, &|_| true) && (b.patch == 0 || !earlier(b, &reached, &|v| v.line() == b.line()))
+    };
+    // A tag cannot be edited, so one that is put back is not held: what these readers had, or
+    // on a prod channel a release older than a final one it had or people had before the ledger.
     let final_here = |e: &Entry| {
         crate::policy::classify_tag(&l.final_tag, &l.pre_tag, &e.ref_).filter(|(_, pre)| pre.is_none()).map(|(v, _)| v)
     };
     let put_back = |b: &Version| {
-        shipped().any(|e| e.commit == commit && as_public(e)) || (prod && here().filter_map(final_here).any(|v| v > *b))
+        shipped().any(|e| e.commit == commit && reached(e))
+            || (prod
+                && (here().filter_map(final_here).any(|v| v > *b) || before_edition.as_ref().is_some_and(|v| v >= b)))
     };
-    let opens = (prod || !unnamed(version)) && base(version).is_ok_and(|b| new_line(&b) && !put_back(&b));
+    let named = base(version).ok().filter(|_| !unnamed(version));
+    let opens = named.as_ref().is_some_and(|b| new_line(b) && !put_back(b));
+    if let Some(b) =
+        named.filter(|b| b.patch == 0 && before_edition.is_none() && ch.is_some_and(|c| c.tier != Tier::Dev))
+    {
+        if !shipped().any(|e| same_platform(e) && named_release(e).is_some()) {
+            crate::warn!(
+                "edition: {channel}: {b} counts as a first release, for the ledger has none before it; if people had one, set `released` under [lines]"
+            );
+        }
+    }
     if opens || !features.is_empty() {
         let build = base(version).map_err(|e| one(format!("features need a build version: {e}")))?;
         let is_out = |name: &str| out_in(name).iter().any(|v| *v <= build);
@@ -402,7 +428,7 @@ pub fn bundle(
         // give it to everyone unasked.
         let is_known = |name: &str| {
             let told = out.get(name).into_iter().flatten();
-            told.filter(|(e, kind, _)| *kind == Kind::Feature && as_public(e))
+            told.filter(|(e, kind, _)| *kind == Kind::Feature && reached(e))
                 .filter_map(|(e, _, _)| named_release(e))
                 .any(|v| v <= build)
         };
@@ -421,25 +447,24 @@ pub fn bundle(
         } else {
             Vec::new()
         };
-        let planned = |n: &Note| n.kind == Kind::Feature && n.planned_for(l, &releases, &build.to_string());
+        let planned = |n: &Note| n.kind == Kind::Feature && n.planned_for(l, &releases, |v| *v == build);
+        // When this build opens X.Y as a patch, what was planned for an X.Y before it that these
+        // readers never got.
+        let opening = |n: &Note| {
+            let line = |v: &Version| v.line() == build.line() && *v <= build;
+            opens && n.kind == Kind::Feature && n.planned_for(l, &releases, line)
+        };
         // Whether what the file says now is due by this build. Concordance lists its latest
         // releases only, so an item in none of them was carried by an older one.
-        let due = |name: &str, n: &Note| match (&n.item, &n.version) {
-            (Some(item), _) => {
-                !releases.iter().any(|r| r.carries.iter().any(|c| c.id == *item))
-                    || versions
-                        .iter()
-                        .chain(&out_in(name))
-                        .any(|v| *v <= build && n.planned_for(l, &releases, &v.to_string()))
-            }
-            (None, Some(v)) => base(v).is_ok_and(|v| v <= build),
-            (None, None) => true,
+        let due = |n: &Note| {
+            let unlisted = |item: &String| !releases.iter().any(|r| r.carries.iter().any(|c| c.id == *item));
+            n.item.as_ref().is_some_and(unlisted) || n.planned_for(l, &releases, |v| *v <= build)
         };
         // Out in this version or an earlier one and still planned for no later one, a
         // feature is no surprise in this build. The gate looks at all the build carries, so
         // an earlier version is refused even where its channel already has the feature.
         for (name, n) in features.iter().filter(|(_, n)| n.is_for(platform)) {
-            if planned(n) || (due(name, n) && is_out(name)) {
+            if planned(n) || opening(n) || (due(n) && is_out(name)) {
                 continue;
             }
             let (plan, instead) = match (n.kind, out_in(name).iter().min()) {
@@ -452,11 +477,23 @@ pub fn bundle(
                 n.note
             ));
         }
-        // Fixes go out as patches; the next minor version waits for what it is for.
-        let brings = |(name, n): (&String, &Note)| planned(n) && out_in(name).iter().all(|v| *v >= build);
-        if opens && !features.iter().any(brings) {
+        // Fixes go out as patches; the next minor version waits for what it is for. A feature
+        // that people had in an earlier X.Y is not it, whatever its plan says now.
+        let had_before = |name: &str| {
+            let told = out.get(name).into_iter().flatten();
+            told.filter(|(e, kind, _)| *kind == Kind::Feature && as_public(e))
+                .filter_map(|(e, _, _)| release(e))
+                .any(|v| v < build && v.line() != build.line())
+        };
+        if opens && !features.iter().any(|(name, n)| opening(n) && !had_before(name)) {
+            let before = if build.patch == 0 {
+                String::new()
+            } else {
+                let line = build.line();
+                format!("; if people had a {line} before the ledger, set `released` under [lines] to the latest version they had")
+            };
             refused.push(format!(
-                "{build} opens a new version, and {dir}/ has no new feature planned for it; ship this as a patch of the version before, or add the feature's note"
+                "{build} opens a new version, and {dir}/ has no new feature planned for it; ship this as a patch of the version before, or add the feature's note{before}"
             ));
         }
     }

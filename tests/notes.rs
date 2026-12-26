@@ -395,6 +395,84 @@ fn leaving_out_the_first_build_of_a_version_is_no_way_around() {
 }
 
 #[test]
+fn testers_having_a_version_does_not_open_it_for_everyone() {
+    let platforms = "\n[channels.app-store]\ntier = \"prod\"\nkind = \"app-store\"\ntarget = \"a\"\nplatform = \"ios\"\nrun = [\"true\"]\n\n[channels.play]\ntier = \"prod\"\nkind = \"app-store\"\ntarget = \"p\"\nplatform = \"android\"\nrun = [\"true\"]\n";
+    let a = app("testers-first", platforms);
+    let goes = |channel: &str, r: &str| {
+        let out = apply(&a.work, &["deploy", channel, r]);
+        assert_eq!(out.code, 0, "{channel} {r}: {}", out.all());
+    };
+    release(&a, "1.3.4");
+    goes("app-store", "v1.3.4");
+    goes("play", "v1.3.4");
+    a.note("video", &feature("Video books.", "version = \"1.4.0\""));
+    release(&a, "1.4.0");
+    goes("ios-internal", "main");
+    // The feature is put off: what testers had, or the other platform, opens nothing here.
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    release(&a, "1.4.1");
+    a.refused(&["deploy", "app-store", "v1.4.1"], "1.4.1 opens a new version");
+    let head = git(&a.work, &["rev-parse", "HEAD"]);
+    goes("play", "v1.4.0");
+    had(&a, "play", "prod", "1.4.1", &head);
+    a.refused(&["deploy", "app-store", "v1.4.1"], "1.4.1 opens a new version");
+    // Testers are past it.
+    assert_eq!(edition(&a.work, &["deploy", "ios-friends", "main"]).code, 0);
+    // 1.4.0 never reached the store, so its feature may come with a later patch.
+    a.note("video", &feature("Video books.", "version = \"1.4.0\""));
+    release(&a, "1.4.2");
+    goes("app-store", "v1.4.2");
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    release(&a, "1.4.3");
+    goes("app-store", "v1.4.3");
+}
+
+#[test]
+fn each_platform_has_its_own_first_release() {
+    let a = app("first-android", "");
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    set_version(&a.work, "1.4.0");
+    a.push("1.4.0");
+    assert_eq!(edition(&a.work, &["deploy", "play-internal", "main"]).code, 0);
+    a.refused(&["deploy", "ios-internal", "main"], "1.4.0 opens a new version");
+}
+
+#[test]
+fn a_feature_whose_version_was_never_out_comes_with_the_next_patch() {
+    let a = app("never-out", STORE);
+    release(&a, "1.3.4");
+    assert_eq!(apply(&a.work, &["deploy", "store", "v1.3.4"]).code, 0);
+    a.note("video", &feature("Video books.", "version = \"1.4.0\""));
+    release(&a, "1.4.1");
+    assert_eq!(apply(&a.work, &["deploy", "store", "v1.4.1"]).code, 0);
+    // One that missed a version people have is planned again.
+    a.note("late", &feature("Late.", "version = \"1.4.0\""));
+    release(&a, "1.4.2");
+    a.refused(&["deploy", "store", "v1.4.2"], "is planned for 1.4.0, and this build is 1.4.2");
+}
+
+#[test]
+fn what_people_had_before_the_ledger_is_named() {
+    let a = app("before-ledger", STORE);
+    for v in ["1.2.9", "1.3.0", "1.3.5", "1.4.0"] {
+        release(&a, v);
+    }
+    assert_eq!(apply(&a.work, &["deploy", "store", "v1.2.9"]).code, 0);
+    for v in ["v1.3.5", "v1.3.0"] {
+        a.refused(&["deploy", "store", v], "opens a new version");
+    }
+    a.refused(&["deploy", "store", "v1.3.5"], "set `released` under [lines]");
+    let cfg = std::fs::read_to_string(a.work.join("edition.toml")).expect("config");
+    write(&a.work, "edition.toml", &cfg.replace("[lines]\n", "[lines]\nreleased = \"1.3.4\"\n"));
+    a.push("Say what people had");
+    for v in ["v1.3.5", "v1.3.0"] {
+        let out = edition(&a.work, &["deploy", "store", v]);
+        assert_eq!(out.code, 0, "{v}: {}", out.all());
+    }
+    a.refused(&["deploy", "store", "v1.4.0"], "1.4.0 opens a new version");
+}
+
+#[test]
 fn a_release_can_be_put_back() {
     let a = app("put-back", STORE);
     for v in ["1.2.0", "1.3.4", "1.4.0"] {
@@ -408,7 +486,9 @@ fn a_release_can_be_put_back() {
     // A candidate of a later version does not make 1.4.0 an old release, a final one does.
     for channel in ["review", "store"] {
         a.refused(&["deploy", channel, "v1.4.0"], "1.4.0 opens a new version");
-        assert_eq!(apply(&a.work, &["deploy", channel, "v1.5.0"]).code, 0);
+        // What a promote puts there counts like a deploy.
+        let to = if channel == "review" { ["deploy", "review", "v1.5.0"] } else { ["promote", "review", "store"] };
+        assert_eq!(apply(&a.work, &to).code, 0);
         for old in ["v1.4.0", "v1.2.0"] {
             let out = edition(&a.work, &["deploy", channel, old]);
             assert_eq!(out.code, 0, "{channel} {old}: {}", out.all());
@@ -464,6 +544,7 @@ fn an_app_that_joins_says_what_people_had() {
         a.push("1.3.0");
         let out = edition(&a.work, &["deploy", "ios-internal", "main"]);
         assert_eq!(out.code, code, "{name}: {}", out.all());
+        assert_eq!(out.stderr.contains("1.3.0 counts as a first release"), code == 0, "{}", out.stderr);
         set_version(&a.work, "1.2.2");
         a.push("1.2.2");
         assert_eq!(a.deploy("ios-internal").code, 0);
@@ -494,6 +575,19 @@ fn main_under_its_suffix_opens_nothing_yet() {
     assert_eq!(apply(&work, &["deploy", "store-review", "v0.6.1"]).code, 0);
     let out = edition(&work, &["deploy", "store-review", "v0.7.0"]);
     assert!(out.code == 1 && out.stderr.contains("0.7.0 opens a new version"), "{}", out.all());
+    // A tag goes by its own version, so one frozen on a commit with the suffix is held as well.
+    set_version(&work, "0.8.0-dev");
+    let head = commit_all(&work, "Shipped under its suffix");
+    git(&work, &["push", "-q", "origin", "main", "main:refs/heads/release/0.8"]);
+    git(&work, &["tag", "-a", "v0.8.0", "-m", "0.8.0"]);
+    git(&work, &["push", "-q", "origin", "v0.8.0"]);
+    let pin = format!("{cfg}\n[verify.frozen_tags.\"v0.8.0\"]\ncommit = \"{head}\"\nversion = \"0.8.0-dev\"\n");
+    write(&work, "edition.toml", &pin);
+    let out = edition(&work, &["deploy", "store-review", "v0.8.0"]);
+    assert!(out.code == 1 && out.stderr.contains("0.8.0 opens a new version"), "{}", out.all());
+    // The check of a pull request does not ask main for the feature of a version it only heads for.
+    let out = edition(&work, &["notes"]);
+    assert_eq!(out.code, 0, "{}", out.all());
 }
 
 #[test]
@@ -690,7 +784,8 @@ fn concordance_says_which_version_a_feature_is_planned_for() {
     write(&bins, "concordance", "#!/bin/sh\nexit 1\n");
     let blind = edition(&a.work, &["deploy", "ios-friends", "main"]);
     assert!(blind.code == 0 && blind.stderr.contains("were not checked against Concordance"), "{}", blind.all());
-    // Testers have it; the store is not given it unasked.
+    // Testers have it; Android and the store are not given it unasked.
+    a.refused(&["deploy", "play-internal", "main"], "refused: concordance track failed");
     release(&a, "1.3.3");
     a.refused(&["deploy", "store", "v1.3.3"], "refused: concordance track failed");
     // Another platform's new feature is not this build's matter.

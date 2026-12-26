@@ -492,17 +492,22 @@ called a fix is for the reviewer of the pull request to catch.
 
 Fixes and small improvements go out as patches of a version that is out. Every build of
 `X.Y.0`, a candidate included, is refused unless its folder has a feature planned for it that
-did not go out in an earlier version. So is a later `X.Y.Z` when no build of `X.Y` came before
-it on the ledger. Not held are:
+people did not have in an earlier `X.Y`. So is a later `X.Y.Z` when its readers had no build of
+`X.Y` before it: none on a channel of the same platform and at least as public. Testers
+having had 1.4.0 does not open 1.4 in the store. Such a patch may bring a feature planned for
+any `X.Y` version up to its own, so 1.4.1 can carry what 1.4.0 was for. Not held are:
 
-- a first release: nothing lower is on the ledger, nor in `[lines] released`, the latest
-  version people had before Edition kept the ledger;
-- `main` under its development suffix, on any channel but a prod one;
-- a commit that a channel at least as public already had;
-- on a prod channel, a release older than a final one it has had.
+- a first release: nothing lower is on the ledger for its platform, nor in `[lines] released`,
+  the latest version people had before Edition kept the ledger;
+- `main` under its development suffix;
+- a commit that a channel of its platform at least as public already had;
+- on a prod channel, a release older than a final one it has had, or no newer than `released`.
+  This lasts: once 2.0.0 is out there, a new 1.9.0 is not held.
+
+Every prod channel counts as equally public, one for reviewers included.
 
 If Concordance cannot be read, a patch goes ahead when all its features are out on a channel
-at least as public as its own.
+of its platform at least as public.
 
 The version may go down between builds (test
 builds of 1.4.0, then 1.3.2 with fixes for everyone): the build number still goes up, and
