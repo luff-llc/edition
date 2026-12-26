@@ -18,7 +18,7 @@
 //! a fix is for the reviewer of the pull request to judge.
 
 use crate::concordance::Release;
-use crate::config::Loaded;
+use crate::config::{Loaded, Tier};
 use crate::git::Git;
 use crate::ledger::Entry;
 use crate::version::Version;
@@ -361,8 +361,14 @@ pub fn bundle(
     };
     let shipped = || entries.iter().filter(|e| e.shipped());
     // What main ships under its development suffix is no version yet.
-    let versions: Vec<Version> =
-        shipped().filter(|e| !e.version.as_deref().is_some_and(unnamed)).filter_map(release).collect();
+    let named_release = |e: &Entry| release(e).filter(|_| !e.version.as_deref().is_some_and(unnamed));
+    let before_edition = l.cfg.lines.released.as_deref().and_then(|v| base(v).ok());
+    let versions: Vec<Version> = shipped().filter_map(named_release).chain(before_edition).collect();
+    let tier = l.cfg.channels.get(channel).map(|c| c.tier);
+    let prod = tier == Some(Tier::Prod);
+    // Whether an entry's readers are at least the ones this channel has.
+    let as_public =
+        |e: &Entry| e.tier.as_deref() == Some(Tier::Prod.name()) || (!prod && e.tier.as_deref() != Some("dev"));
     // The versions a feature went out in.
     let out_in = |name: &str| -> Vec<Version> {
         let told = out.get(name).into_iter().flatten();
@@ -374,26 +380,39 @@ pub fn bundle(
     if here().any(|e| e.commit == commit) {
         return Ok(Bundle { new, refused, reworded });
     }
-    // Every build of X.Y.0 needs a feature of that version in it, not only the first. A
-    // first release has nothing before it to be a patch of, and a release tag older than what
-    // a prod channel has had is one being put back.
-    let older_release = |b: &Version| {
-        l.cfg.channels.get(channel).is_some_and(|c| c.tier == crate::config::Tier::Prod)
-            && here().filter_map(release).any(|v| v > *b)
+    // A new X.Y is there for a feature. Every build of X.Y.0 needs one planned for it, and so
+    // does a later patch when no build of that X.Y came before it: leaving out X.Y.0 is no way
+    // around. A first release has nothing before it to be a patch of.
+    let new_line = |b: &Version| {
+        versions.iter().any(|v| v < b) && (b.patch == 0 || !versions.iter().any(|v| v.line() == b.line() && v < b))
     };
-    let opens = !unnamed(version)
-        && base(version).is_ok_and(|b| b.patch == 0 && versions.iter().any(|v| *v < b) && !older_release(&b));
+    // A tag cannot be edited, so one that is put back is not held: what channels at least as
+    // public had, or a release older than a final one this prod channel had.
+    let final_here = |e: &Entry| {
+        crate::policy::classify_tag(&l.final_tag, &l.pre_tag, &e.ref_).filter(|(_, pre)| pre.is_none()).map(|(v, _)| v)
+    };
+    let put_back = |b: &Version| {
+        shipped().any(|e| e.commit == commit && as_public(e)) || (prod && here().filter_map(final_here).any(|v| v > *b))
+    };
+    let opens = (prod || !unnamed(version)) && base(version).is_ok_and(|b| new_line(&b) && !put_back(&b));
     if opens || !features.is_empty() {
         let build = base(version).map_err(|e| one(format!("features need a build version: {e}")))?;
         let is_out = |name: &str| out_in(name).iter().any(|v| *v <= build);
+        // Out where the readers are at least this channel's: testers having it is not enough to
+        // give it to everyone unasked.
+        let is_known = |name: &str| {
+            let told = out.get(name).into_iter().flatten();
+            told.filter(|(e, kind, _)| *kind == Kind::Feature && as_public(e))
+                .filter_map(|(e, _, _)| named_release(e))
+                .any(|v| v <= build)
+        };
+        let unsure = |(name, n): (&String, &Note)| n.item.is_some() && n.is_for(platform) && !is_known(name);
         let releases = if features.values().any(|n| n.item.is_some()) {
             match crate::concordance::releases(l) {
                 Ok(r) => r,
                 // It decides about a feature that is not out. For the others it could only say
                 // that one was put off since, which is no reason to hold up a fix.
-                Err(e) if opens || features.iter().any(|(name, n)| n.item.is_some() && !is_out(name)) => {
-                    return Err(one(e))
-                }
+                Err(e) if opens || features.iter().any(unsure) => return Err(one(e)),
                 Err(e) => {
                     crate::warn!("edition: features that are out were not checked against Concordance: {e}");
                     Vec::new()

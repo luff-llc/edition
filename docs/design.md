@@ -490,11 +490,19 @@ the same rules to HEAD, for a pull request; without a channel it does so for eve
 is what a pull request should run, since a reworded note is refused only where it was told. The gate reads what the note says: a feature
 called a fix is for the reviewer of the pull request to catch.
 
-Fixes and small improvements go out as patches. Every build of `X.Y.0`, a candidate included,
-is refused unless its folder has a feature planned for it that did not go out in an earlier
-version. Not held are a first release, `main` under its development suffix, a commit its
-channel already had, and on a prod channel a release older than one it has had. If
-Concordance cannot be read, a patch whose features are all out goes ahead.
+Fixes and small improvements go out as patches of a version that is out. Every build of
+`X.Y.0`, a candidate included, is refused unless its folder has a feature planned for it that
+did not go out in an earlier version. So is a later `X.Y.Z` when no build of `X.Y` came before
+it on the ledger. Not held are:
+
+- a first release: nothing lower is on the ledger, nor in `[lines] released`, the latest
+  version people had before Edition kept the ledger;
+- `main` under its development suffix, on any channel but a prod one;
+- a commit that a channel at least as public already had;
+- on a prod channel, a release older than a final one it has had.
+
+If Concordance cannot be read, a patch goes ahead when all its features are out on a channel
+at least as public as its own.
 
 The version may go down between builds (test
 builds of 1.4.0, then 1.3.2 with fixes for everyone): the build number still goes up, and
@@ -672,7 +680,7 @@ offset. Edition never reads it back.
 | `ledger_branch` | the orphan branch that holds the ledger (default `edition/ledger`) |
 | `ledger` | where an in-tree ledger from before the ledger branch lives, for `edition ledger migrate` (default `releases/ledger.toml`) |
 | `[tags] final`, `prerelease`, `prerelease_files` | tag templates (`v{version}`, `v{version}-rc.{n}`); what version files say at a candidate (`base` or `full`) |
-| `[lines] branch`, `dev_suffix`, `hotfix_branch` | `release/{line}`; `dev` (may be empty); `hotfix/{version}` |
+| `[lines] branch`, `dev_suffix`, `hotfix_branch`, `released` | `release/{line}`; `dev` (may be empty); `hotfix/{version}`; the latest version from before the ledger |
 | `[[version_files]] path`, `pattern`, `after` | where the version is stated |
 | `changelog` | the changelog read for in-flight work (default `CHANGELOG.md`; a relative path inside the repository) |
 | `notes` | the folder of release notes, one file per change |
