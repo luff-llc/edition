@@ -415,7 +415,7 @@ are three kinds of gate:
   - **History.** A check that sets `history = true` gets a private repository beside its
     tree, with a copy of the objects it needs: HEAD at the deployed commit, its ancestors and
     the tags on them, and nothing else the clone holds. The copy is made for each such check
-    and counts against `check_tree.max_total_bytes`. It has no branches, remotes, hooks or configuration of the clone's, and
+    and may be `max_history_bytes` (8 GiB) as git stores it. It has no branches, remotes, hooks or configuration of the clone's, and
     goes with the tree. The tags are bound in the plan.
   - **Ownership.** One lock, `<that>/.lock`, is held while a tree's directory is created
     and while stale ones are swept. The directory is made with `mkdir`, which fails if
@@ -477,24 +477,28 @@ binds it.
 
 A file is one change, known by its name. A channel that was told about it is not told again:
 not when the file is reworded, when a fix is taken out and landed again, or when the store
-cut the text ("And 3 more.") or rejected the build. Renaming the file tells it again.
+rejected the build. Renaming the file tells it again. Notes the store's limit left out ("And
+3 more.") come with the next build, except features, which count as out with the build.
 `edition notes` refuses other words in a file its channel was told about; a deploy only
 points them out, because a tag cannot be edited. A feature that is out and then renamed
 counts as a new one, so it needs a plan for the version it is in.
 
 A feature names its plan: a Concordance `item`, which the release for the build's version
-must carry, or a `version`. In any other version's build it is refused, unless another
-channel already got it in that version or an earlier one. `edition notes <channel>` applies
+must carry, or a `version`. In any other version's build it is refused, unless it already
+went out in that version or an earlier one and is not planned for a later one since. `edition notes <channel>` applies
 the same rules to HEAD, for a pull request. The gate reads what the note says: a feature
 called a fix is for the reviewer of the pull request to catch.
 
-Fixes and small improvements go out as patches. A build of a plain `X.Y.0` is refused while
-no feature in the folder is planned for it. The version may go down between builds (test
+Fixes and small improvements go out as patches. The build that opens `X.Y.0`, a candidate
+included, is refused while the folder has no new feature planned for it. That is the first
+build above every version on the ledger: a first release, a rollback and `main` under its
+development suffix are not held. The version may go down between builds (test
 builds of 1.4.0, then 1.3.2 with fixes for everyone): the build number still goes up, and
 the 1.3.2 build is refused if a 1.4.0 feature is still in it.
 
-`edition noted <base>` is the check for a pull request: it fails unless the change adds a
-note, or a commit in it ends with `Note: none, WHY`.
+`edition noted <base>` is the check for a pull request, run with its base fetched: it fails
+unless the change adds a note, or the message of its last commit has a line
+`Note: none, WHY`.
 
 `{notes}` is text a contributor wrote, so it goes only in `env`, never in a command's
 arguments, where a remote shell could run it.
@@ -681,7 +685,7 @@ offset. Edition never reads it back.
 | `[run] trust_group_writable` | exact canonical paths of group-writable directories to allow in `path` (for example `/opt/homebrew/bin`); each one in use is printed with the plan and part of its hash |
 | `[run] tool_env` | variables git and gh may inherit, such as `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GPG_TTY`, `GNUPGHOME` |
 | `[receipts] ttl_minutes` | receipt lifetime, 1 to 60 (default 30) |
-| `[check_tree] max_entries`, `max_file_bytes`, `max_total_bytes`, `max_listing_bytes` | limits on the tree checks run on (defaults 100 000 entries, 256 MiB, 2 GiB, 32 MiB of listing) |
+| `[check_tree] max_entries`, `max_file_bytes`, `max_total_bytes`, `max_history_bytes`, `max_listing_bytes` | limits on the tree checks run on (defaults 100 000 entries, 256 MiB, 2 GiB, 8 GiB of history, 32 MiB of listing) |
 | `[verify] tags_since` | older tags are not checked against version files (nor for being superseded) |
 | `[verify.frozen_tags."<tag>"] commit, version` | preserve an exact historical tag that shipped with its development suffix |
 | `[verify] superseded_days` | warn about a release superseded by the next patch within this many days of its tag (default 7; 0 turns it off) |

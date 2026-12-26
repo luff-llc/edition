@@ -48,6 +48,7 @@ pub struct Limits {
     pub max_entries: u64,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
+    pub max_history_bytes: u64,
     /// The listing itself: paths and their metadata, in bytes.
     pub max_listing_bytes: u64,
 }
@@ -58,6 +59,7 @@ impl Default for Limits {
             max_entries: 100_000,
             max_file_bytes: 256 << 20,
             max_total_bytes: 2 << 30,
+            max_history_bytes: 8 << 30,
             max_listing_bytes: 32 << 20,
         }
     }
@@ -505,11 +507,11 @@ impl Materialised {
         let revs = format!("{commit}\n{tips}");
         let size = clone.run_input(&["rev-list", "--objects", "--disk-usage", "--stdin"], &revs)?;
         if size.parse::<u64>().map_err(|_| format!("unexpected size of the history: {size:?}"))?
-            > limits.max_total_bytes
+            > limits.max_history_bytes
         {
             return Err(format!(
-                "the history takes {size} bytes, over the {} allowed (check_tree.max_total_bytes)",
-                limits.max_total_bytes
+                "the history takes {size} bytes, over the {} allowed (check_tree.max_history_bytes)",
+                limits.max_history_bytes
             ));
         }
         let pack = store.join("objects/pack/pack").display().to_string();

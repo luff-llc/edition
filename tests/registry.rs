@@ -443,7 +443,7 @@ fn a_check_with_history_sees_its_commits_and_tags_and_nothing_else() {
 
 #[test]
 fn the_history_a_check_gets_is_within_the_limits() {
-    let p = registry("tree-history-size", "", "[check_tree]\nmax_total_bytes = 20000\n", &|work| {
+    let p = registry("tree-history-size", "", "[check_tree]\nmax_history_bytes = 20000\n", &|work| {
         let cfg = std::fs::read_to_string(work.join("edition.toml")).expect("config");
         write(work, "edition.toml", &cfg.replace("[checks.which]\n", "[checks.which]\nhistory = true\n"));
         // Big once, gone from the tree, still in the history; hashes do not compress away.

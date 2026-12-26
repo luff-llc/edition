@@ -941,7 +941,7 @@ pub fn notes(c: &Ctx, channel: &str) -> Res {
     match crate::notes::bundle(l, &c.git, &entries, channel, &head, &version) {
         Err(bad) => refuse(&bad),
         Ok(b) => {
-            crate::say!("{}", crate::notes::text(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)));
+            crate::say!("{}", crate::notes::fit(&b.lines(), "\u{2022}", crate::notes::limit(&ch.kind)).0);
             let refused = [b.refused, b.reworded].concat();
             if refused.is_empty() {
                 Ok(0)
@@ -1700,7 +1700,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     let build_label = build.clone();
     let build = build.unwrap_or_default();
     let host = crate::config::target_host(&ch.target).unwrap_or_default();
-    let notes = crate::notes::text(&brings.lines(), "\u{2022}", crate::notes::limit(&ch.kind));
+    let (notes, shown) = crate::notes::fit(&brings.lines(), "\u{2022}", crate::notes::limit(&ch.kind));
     let vals: Vec<(&str, &str)> = vec![
         ("commit", &commit),
         ("version", &version),
@@ -1892,7 +1892,7 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     e.approved_by = c.approved_by.clone();
     e.evidence = gate_evidence;
     e.pins = pin_text;
-    e.notes = brings.told();
+    e.notes = brings.told(shown);
     let claim = claimed.map(|(platform, after, build)| {
         let mut entry = e.clone();
         entry.id = format!("{}/claim-build/{channel}/{}", e.at, short(&commit));

@@ -320,48 +320,165 @@ fn a_fixes_build_may_follow_test_builds_of_the_next_version() {
 fn a_new_minor_version_waits_for_its_feature() {
     let a = app("version-opens", "");
     a.note("search", &fix("Search keeps your place."));
+    // Nothing went out before, so there is nothing 1.3.0 could be a patch of.
+    set_version(&a.work, "1.3.0");
+    a.push("The first release");
+    assert_eq!(a.deploy("ios-friends").code, 0);
     a.note("later", &feature("Later.", "version = \"1.5.0\"\nplatforms = [\"android\"]"));
     set_version(&a.work, "1.4.0");
     a.push("1.4.0 with a fix");
-    let why = "1.4.0 opens a new version, and no feature in changes/ is planned for it";
+    let why = "1.4.0 opens a new version, and changes/ has no new feature planned for it";
     a.refused(&["deploy", "ios-internal", "main"], why);
+    set_version(&a.work, "1.4.0-rc.1");
+    a.push("A candidate");
+    a.refused(&["deploy", "ios-internal", "main"], why);
+    set_version(&a.work, "1.4.0");
     a.refused(&["notes", "ios-internal"], why);
     // The version is shared, so a feature on one platform opens it for all.
     a.note("video", &feature("Video books.", "version = \"1.4.0\"\nplatforms = [\"android\"]"));
     std::fs::remove_file(a.work.join("changes/later.toml")).expect("rm");
     a.push("Its feature");
     assert_eq!(a.deploy("ios-internal").code, 0);
-    assert_eq!(a.last(), "build 79\nFixed\n• Search keeps your place.");
+    assert_eq!(a.last(), "build 80\nFixed\n• Search keeps your place.");
     // The next build of 1.4.0 brings a fix alone.
     a.note("covers", &fix("Covers load again."));
     a.push("A fix");
     assert_eq!(a.deploy("ios-internal").code, 0);
+    assert_eq!(a.deploy("play-internal").code, 0);
+    // A feature that is out opens nothing more under a new plan.
+    a.note("video", &feature("Video books.", "version = \"1.5.0\"\nplatforms = [\"android\"]"));
+    set_version(&a.work, "1.5.0");
+    a.push("An old feature under a new plan");
+    a.refused(&["deploy", "ios-internal", "main"], "1.5.0 opens a new version");
+    // A version that is out, or is behind one that is, may be put back without one.
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    for old in ["1.4.0", "1.3.0", "1.2.0"] {
+        set_version(&a.work, old);
+        a.push(old);
+        assert_eq!(a.deploy("ios-friends").code, 0);
+    }
+}
+
+#[test]
+fn main_under_its_suffix_opens_nothing_yet() {
+    let cfg = BASE_CONFIG.replacen("product = \"lib\"", "product = \"lib\"\nnotes = \"changes\"", 1);
+    let (_r, work) = project("version-suffix", &cfg, "0.6.1-dev");
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+    set_version(&work, "0.7.0-dev");
+    commit_all(&work, "Next");
+    git(&work, &["push", "-q", "origin", "main"]);
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+}
+
+#[test]
+fn a_feature_that_is_out_is_held_to_its_plan_as_it_is_now() {
+    let a = app("feature-replan", "");
+    let set = |version: &str, note: &str| {
+        a.note("video", note);
+        set_version(&a.work, version);
+        a.push(version);
+    };
+    set("1.9.0", &feature("Video books.", "version = \"1.9.0\""));
+    assert_eq!(a.deploy("ios-internal").code, 0);
+    // Put off, or its file taken for a later feature: no build before that has it.
+    set("1.9.1", &feature("Video books.", "version = \"1.10.0\""));
+    let why = "is planned for 1.10.0, and this build is 1.9.1";
+    a.refused(&["deploy", "ios-internal", "main"], why);
+    a.refused(&["deploy", "ios-friends", "main"], why);
+    // Calling it something else does not get it into an earlier version.
+    for kind in ["better", "fix"] {
+        set("1.8.1", &format!("kind = \"{kind}\"\nnote = \"Video books.\"\n"));
+        let why = "went out as a feature of 1.9.0, and this build is 1.8.1";
+        a.refused(&["deploy", "ios-internal", "main"], why);
+        a.refused(&["deploy", "ios-friends", "main"], why);
+    }
+}
+
+#[test]
+fn a_dev_entry_is_no_release() {
+    use edition::{git::Git, ledger::Entry, ledger_store::Store};
+    let a = app("feature-dev", "");
+    a.note("video", &feature("Video books.", "version = \"1.3.0\""));
+    a.push("A feature that missed 1.3.0");
+    let url = a.work.parent().expect("root").join("origin.git").display().to_string();
+    let git = Git::new(&a.work);
+    let told = |tier: &str| Entry {
+        id: tier.into(),
+        action: "deploy".into(),
+        result: "ok".into(),
+        channel: Some("elsewhere".into()),
+        tier: Some(tier.into()),
+        version: Some("1.3.0".into()),
+        notes: vec!["feature video: Video books.".into()],
+        ..Default::default()
+    };
+    let add = |tier: &str| Store::new(&git, "edition/ledger").append(&url, &url, &told(tier)).expect("append");
+    add("dev");
+    a.refused(&["deploy", "ios-internal", "main"], "is planned for 1.3.0, and this build is 1.3.1");
+    add("staging");
+    assert_eq!(edition(&a.work, &["deploy", "ios-internal", "main"]).code, 0);
 }
 
 #[test]
 fn a_change_brings_a_note_or_says_why_not() {
     let a = app("noted", "");
-    let missing = "this change brings no new file in changes/";
-    let base = git(&a.work, &["rev-parse", "HEAD"]);
+    let missing = "this change brings no new note in changes/";
+    let head = || git(&a.work, &["rev-parse", "HEAD"]);
     let commit = |msg: &str| git(&a.work, &["commit", "-q", "--allow-empty", "-m", msg]);
-    commit("Tidy up");
+    let base = head();
+    for silent in ["", "Note: none", "Note: nonesuch thing", "Note: none-such thing", "Note: none, ", "A Note: none, x"]
+    {
+        commit(&format!("Tidy up\n\n{silent}"));
+        a.refused(&["noted", &base], missing);
+    }
+    for said in [
+        "Note: none, only names",
+        "Note: none - only names",
+        "note: None \u{2014} only names\n\nCo-Authored-By: x <x@example.com>",
+    ] {
+        commit(&format!("Tidy up\n\n{said}"));
+        let out = edition(&a.work, &["noted", &base]);
+        assert_eq!((out.code, out.stdout.trim()), (0, "no note: only names"), "{said}: {}", out.all());
+    }
+    // The last commit speaks for the change, a merge of the base does not.
+    commit("More");
     a.refused(&["noted", &base], missing);
-    commit("Tidy up\n\nNote: none");
-    commit("Tidy up\n\nNote: nonesuch thing");
-    a.refused(&["noted", &base], missing);
-    commit("Tidy up\n\nNote: none \u{2014} only names in the code changed\nReviewed-by: x");
-    let out = edition(&a.work, &["noted", &base]);
-    assert_eq!((out.code, out.stdout.trim()), (0, "no note: only names in the code changed"), "{}", out.all());
+    git(&a.work, &["checkout", "-q", "-b", "theirs", &base]);
+    a.note("theirs", &fix("Theirs."));
+    commit_all(&a.work, "Theirs\n\nNote: none, theirs");
+    git(&a.work, &["checkout", "-q", "main"]);
+    git(&a.work, &["merge", "-q", "--no-ff", "-m", "Merge\n\nNote: none, a merge", "theirs"]);
+    a.refused(&["noted", "theirs"], missing);
+    // What the base got since this change left it is not this change's.
+    git(&a.work, &["checkout", "-q", "-b", "mine", &base]);
+    commit("Mine");
+    a.refused(&["noted", "theirs"], missing);
+    git(&a.work, &["checkout", "-q", "main"]);
 
-    let base = git(&a.work, &["rev-parse", "HEAD"]);
-    a.note("search", &fix("Search keeps your place."));
-    commit_all(&a.work, "Search");
-    assert_eq!(edition(&a.work, &["noted", &base]).stdout.trim(), "this change brings changes/search.toml");
-    // Editing a note that was there is not a new one.
-    let base = git(&a.work, &["rev-parse", "HEAD"]);
+    let base = head();
+    write(&a.work, "changes/deeper/x.toml", &fix("Deeper."));
+    write(&a.work, "changes/README.md", "x");
+    commit_all(&a.work, "No notes");
+    a.refused(&["noted", &base], missing);
+    a.note("bad", "kind = \"fix\"\n");
+    commit_all(&a.work, "A bad one");
+    a.refused(&["noted", &base], "changes/bad.toml: ");
+    a.note("bad", &fix("Search keeps your place."));
+    commit_all(&a.work, "A good one");
+    assert_eq!(edition(&a.work, &["noted", &base]).stdout.trim(), "this change brings changes/bad.toml");
+
+    // Another name, other words, or a note taken out: none is a new note.
+    let base = head();
+    git(&a.work, &["mv", "changes/bad.toml", "changes/search.toml"]);
+    commit("Rename");
+    a.refused(&["noted", &base], missing);
     a.note("search", &fix("Search holds your place."));
     commit_all(&a.work, "Reword");
+    let base = git(&a.work, &["rev-parse", "HEAD~1"]);
     a.refused(&["noted", &base], missing);
+    std::fs::remove_file(a.work.join("changes/search.toml")).expect("rm");
+    commit_all(&a.work, "Take it out");
+    a.refused(&["noted", "HEAD~1"], missing);
 }
 
 #[test]
@@ -420,6 +537,21 @@ fn concordance_says_which_version_a_feature_is_planned_for() {
     a.push("Not for now");
     a.refused(&["deploy", "ios-internal", "main"], "is planned for 1.4.0 (player.video, per Concordance)");
     a.refused(&["deploy", "ios-internal", "main"], "is planned in no Concordance release (player.lost)");
+    std::fs::remove_file(a.work.join("changes/video.toml")).expect("rm");
+    std::fs::remove_file(a.work.join("changes/lost.toml")).expect("rm");
+    set_version(&a.work, "1.3.2");
+    a.push("A patch");
+    // Concordance moves on: it lists only the latest releases, so a feature that is out may
+    // be in none. One it has moved to a later release is held back again.
+    let list = |releases: &str| {
+        let script = std::fs::read_to_string(&bin).expect("script");
+        let from = script.find("'{").expect("json");
+        write(&bins, "concordance", &format!("{}'{{\"releases\":[{releases}]}}' > \"$out\"\n", &script[..from]));
+    };
+    list("");
+    assert_eq!(edition(&a.work, &["deploy", "ios-friends", "main"]).code, 0);
+    list("{\"id\":\"1.4.0\",\"state\":\"idea\",\"carries\":[{\"id\":\"player.speed\"}]}");
+    a.refused(&["deploy", "ios-friends", "main"], "is planned for 1.4.0 (player.speed, per Concordance)");
 }
 
 #[test]
@@ -547,13 +679,17 @@ fn notes_fit_the_store() {
     assert_eq!(a.deploy("play-internal").code, 0);
     let text = a.last().replace("build 1\n", "");
     assert!(text.chars().count() <= 500 && text.contains("• 04 ") && text.ends_with("And 7 more."), "{text}");
+    // What was left out comes with the next build.
+    assert_eq!(a.deploy("play-internal").code, 0);
+    assert!(a.last().starts_with("build 2\nFixed\n• 05 ") && a.last().contains("• 09 "), "{}", a.last());
+    assert!(!a.last().contains("• 04 "), "{}", a.last());
     // A store may count an emoji as two.
     for i in 0..4 {
         a.note(&format!("e{i}"), &fix(&"\u{1f600}".repeat(100)));
     }
     a.push("Emoji");
     let text = edition(&a.work, &["notes", "play-internal"]).stdout;
-    assert!(text.trim_end().ends_with("And 2 more.") && text.trim_end().encode_utf16().count() <= 500, "{text}");
+    assert!(text.trim_end().ends_with("And 4 more.") && text.trim_end().encode_utf16().count() <= 500, "{text}");
     assert_eq!(a.deploy("ios-internal").code, 0);
     assert!(a.last().contains("• 11 "), "TestFlight has room for all: {}", a.last());
 }

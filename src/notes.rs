@@ -287,9 +287,16 @@ pub struct Bundle {
 }
 
 impl Bundle {
-    /// What the build's ledger entry keeps.
-    pub fn told(&self) -> Vec<String> {
-        self.new.iter().map(|(name, n)| n.told(name)).collect()
+    /// What the build's ledger entry keeps, given how many notes its text had room for: the
+    /// notes shown, so the rest are still new to the next build, and every feature, since
+    /// the build carries it.
+    pub fn told(&self, shown: usize) -> Vec<String> {
+        let in_order = Kind::ALL.iter().flat_map(|k| self.new.iter().filter(move |(_, n)| n.kind == *k));
+        in_order
+            .enumerate()
+            .filter(|(i, (_, n))| *i < shown || n.kind == Kind::Feature)
+            .map(|(_, (name, n))| n.told(name))
+            .collect()
     }
 
     pub fn lines(&self) -> Vec<(Kind, &str)> {
@@ -318,14 +325,16 @@ pub fn bundle(
     }
     let (named, mut bad) = files(git, commit, dir).map_err(|e| vec![e])?;
     let mut new = Notes::new();
-    // Every feature in the build's commit, told or not.
+    // Every feature in the build's commit, told or not. What went out as a feature is one,
+    // whatever its file calls it now.
     let mut features = Notes::new();
     let mut reworded = Vec::new();
     for (name, text) in named {
         let before = out.get(name.as_str()).map(Vec::as_slice).unwrap_or_default();
         let here = before.iter().find(|(e, _, _)| e.channel.as_deref() == Some(channel));
         let note = note(l, &text, !before.is_empty());
-        if let Some(n) = note.as_ref().ok().filter(|n| n.kind == Kind::Feature) {
+        let was_feature = before.iter().any(|(_, kind, _)| *kind == Kind::Feature);
+        if let Some(n) = note.as_ref().ok().filter(|n| n.kind == Kind::Feature || was_feature) {
             features.insert(name.clone(), n.clone());
         }
         match (note, here) {
@@ -343,39 +352,67 @@ pub fn bundle(
     }
     let one = |e: String| vec![e];
     let base = |v: &str| Version::parse(v).map(|v| v.base());
-    // Out in this version or an earlier one, a feature is no surprise in this build; an
-    // earlier version than the one it came out in still may not carry it. A dev build is no
-    // release, should one ever be on the ledger.
-    let is_out = |name: &str, build: &Version| {
-        out.get(name).into_iter().flatten().any(|(e, kind, _)| {
-            *kind == Kind::Feature
-                && e.tier.as_deref() != Some("dev")
-                && e.version.as_deref().is_some_and(|v| base(v).is_ok_and(|v| v <= *build))
-        })
+    // The version of an entry that counts as a release: a dev build is none, should one
+    // ever be on the ledger.
+    let release = |e: &Entry| -> Option<Version> {
+        e.version.as_deref().filter(|_| e.tier.as_deref() != Some("dev")).and_then(|v| base(v).ok())
     };
+    let versions: Vec<Version> = entries.iter().filter(|e| e.shipped()).filter_map(release).collect();
+    // The versions a feature went out in.
+    let out_in = |name: &str| -> Vec<Version> {
+        let told = out.get(name).into_iter().flatten();
+        told.filter(|(_, kind, _)| *kind == Kind::Feature).filter_map(|(e, _, _)| release(e)).collect()
+    };
+    // A version is opened by the first build of an X.Y.0 above all that went out before.
+    // One that is out may be put back, a first release has nothing before it to patch, and
+    // main under its development suffix is no version yet.
+    let suffix = Some(l.cfg.lines.dev_suffix.as_str()).filter(|s| !s.is_empty());
+    let opens = !versions.is_empty()
+        && Version::parse(version).is_ok_and(|v| {
+            v.patch == 0 && (v.pre.is_none() || v.pre.as_deref() != suffix) && versions.iter().all(|o| *o < v.base())
+        });
     let mut refused = Vec::new();
-    let opens = Version::parse(version).is_ok_and(|v| v.is_final() && v.patch == 0);
     if opens || !features.is_empty() {
         let build = base(version).map_err(|e| one(format!("features need a build version: {e}")))?;
-        let asks = |(name, n): (&String, &Note)| n.item.is_some() && (opens || !is_out(name, &build));
-        let releases =
-            if features.iter().any(asks) { crate::concordance::releases(l).map_err(one)? } else { Vec::new() };
-        let planned = |n: &Note| n.planned_for(l, &releases, &build.to_string());
-        // The gate looks at all the build carries, so one of an earlier version is refused
-        // even where its channel was told about the feature in a later one.
-        for (name, n) in features.iter().filter(|(_, n)| n.is_for(platform)) {
-            if !is_out(name, &build) && !planned(n) {
-                refused.push(format!(
-                    "{dir}/{name}.toml: \"{}\" is planned {}, and this build is {build}; take it out of this build or change its plan",
-                    n.note,
-                    n.plan(&releases)
-                ));
+        let releases = if features.values().any(|n| n.item.is_some()) {
+            crate::concordance::releases(l).map_err(one)?
+        } else {
+            Vec::new()
+        };
+        let planned = |n: &Note| n.kind == Kind::Feature && n.planned_for(l, &releases, &build.to_string());
+        // Whether what the file says now is due by this build. Concordance lists its latest
+        // releases only, so an item in none of them was carried by an older one.
+        let due = |n: &Note| match (&n.item, &n.version) {
+            (Some(item), _) => {
+                !releases.iter().any(|r| r.carries.iter().any(|c| c.id == *item))
+                    || versions.iter().any(|v| *v <= build && n.planned_for(l, &releases, &v.to_string()))
             }
+            (None, Some(v)) => base(v).is_ok_and(|v| v <= build),
+            (None, None) => true,
+        };
+        // Out in this version or an earlier one and still planned for no later one, a
+        // feature is no surprise in this build. The gate looks at all the build carries, so
+        // an earlier version is refused even where its channel already has the feature.
+        for (name, n) in features.iter().filter(|(_, n)| n.is_for(platform)) {
+            let went_out = out_in(name);
+            if planned(n) || (due(n) && went_out.iter().any(|v| *v <= build)) {
+                continue;
+            }
+            let plan = match (n.kind, went_out.iter().min()) {
+                (Kind::Feature, _) => format!("is planned {}", n.plan(&releases)),
+                (_, Some(v)) => format!("went out as a feature of {v}"),
+                (_, None) => continue,
+            };
+            refused.push(format!(
+                "{dir}/{name}.toml: \"{}\" {plan}, and this build is {build}; take it out of this build or change its plan",
+                n.note
+            ));
         }
         // Fixes go out as patches; the next minor version waits for what it is for.
-        if opens && !features.values().any(planned) {
+        let brings = |(name, n): (&String, &Note)| planned(n) && out_in(name).iter().all(|v| *v >= build);
+        if opens && !features.iter().any(brings) {
             refused.push(format!(
-                "{build} opens a new version, and no feature in {dir}/ is planned for it; ship this as a patch of the version before, or add the feature's note"
+                "{build} opens a new version, and {dir}/ has no new feature planned for it; ship this as a patch of the version before, or add the feature's note"
             ));
         }
     }
@@ -395,9 +432,11 @@ pub fn limit(kind: &str) -> Option<usize> {
 /// The notes as text: a heading for each kind there is, and a line for each note. Notes
 /// that do not fit in `limit` are counted on the last line. The limit is held in UTF-16
 /// units, the largest count a store may use.
-pub fn text(notes: &[(Kind, &str)], bullet: &str, limit: Option<usize>) -> String {
+///
+/// Returns how many notes are shown with it.
+pub fn fit(notes: &[(Kind, &str)], bullet: &str, limit: Option<usize>) -> (String, usize) {
     if notes.is_empty() {
-        return NOTHING_NEW.to_string();
+        return (NOTHING_NEW.to_string(), 0);
     }
     let render = |shown: usize| {
         let mut out: Vec<String> = Vec::new();
@@ -415,8 +454,8 @@ pub fn text(notes: &[(Kind, &str)], bullet: &str, limit: Option<usize>) -> Strin
         }
         out.join("\n\n")
     };
-    let fits = |t: &String| limit.is_none_or(|max| t.encode_utf16().count() <= max);
-    (0..=notes.len()).rev().map(render).find(fits).unwrap_or_default()
+    let fits = |(t, _): &(String, usize)| limit.is_none_or(|max| t.encode_utf16().count() <= max);
+    (0..=notes.len()).rev().map(|n| (render(n), n)).find(fits).unwrap_or_default()
 }
 
 /// A note as Markdown that shows its characters and nothing else.
@@ -430,28 +469,46 @@ fn markdown(text: &str) -> String {
     })
 }
 
-/// Whether the change from `base` to HEAD says what it brings: a new note, or a commit
-/// that ends with `Note: none, WHY`.
+/// The reason in a `Note: none, WHY` line. A word that only starts with "none" is no reason,
+/// and neither is "none" alone.
+fn no_note(line: &str) -> Option<&str> {
+    let after = |s: &'_ str, word: &str| s.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let line = line.trim();
+    let rest = after(line, "note:").then(|| line["note:".len()..].trim_start())?;
+    let rest = after(rest, "none").then(|| &rest["none".len()..])?;
+    let parted = rest.starts_with(|c: char| c.is_whitespace() || ",;:.(\u{2013}\u{2014}".contains(c));
+    let why = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+    (parted && !why.is_empty()).then_some(why)
+}
+
+/// Whether the change from where it left `base` to HEAD says what it brings: a new note, or
+/// a line `Note: none, WHY` anywhere in the message of its last commit that is no merge
+/// (attribution lines may follow it).
 pub fn stated(l: &Loaded, git: &Git, base: &str) -> Result<Result<String, String>, String> {
     let dir = l.cfg.notes.as_deref().ok_or("set `notes`, the folder of release notes, in edition.toml first")?;
     let base = git.resolve(base).ok_or_else(|| format!("{base} is not a commit here"))?;
-    let range = format!("{base}...HEAD");
-    let added =
-        git.run(&["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", &range, "--", &format!("{dir}/")])?;
-    if let Some(path) = added.split('\0').find(|p| !p.is_empty()) {
-        return Ok(Ok(format!("this change brings {path}")));
+    // A file that only got another name is the note it was.
+    let (range, folder) = (format!("{base}...HEAD"), format!("{dir}/"));
+    let added = git.run(&["diff", "--name-only", "-M100%", "--diff-filter=A", "-z", &range, "--", &folder])?;
+    let (named, _) = files(git, "HEAD", dir)?;
+    let mut brings = Vec::new();
+    for (name, text) in &named {
+        let path = format!("{dir}/{name}.toml");
+        if added.split('\0').any(|p| p == path) {
+            if let Err(e) = note(l, text, false) {
+                return Ok(Err(format!("{path}: {e}")));
+            }
+            brings.push(path);
+        }
     }
-    let trailers = git.run(&["log", "--format=%(trailers:key=Note,valueonly,unfold)", &format!("{base}..HEAD")])?;
-    let why = |line: &str| {
-        let rest = line.trim().strip_prefix("none")?;
-        // A separator, then a reason: "none" alone, or "nonesuch", says nothing.
-        let reason = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
-        (reason.len() < rest.len() && !reason.is_empty()).then(|| reason.to_string())
-    };
-    Ok(match trailers.lines().find_map(why) {
-        Some(reason) => Ok(format!("no note: {reason}")),
+    if !brings.is_empty() {
+        return Ok(Ok(format!("this change brings {}", brings.join(", "))));
+    }
+    let last = git.run(&["log", "-1", "--no-merges", "--topo-order", "--format=%B", &format!("{base}..HEAD"), "--"])?;
+    Ok(match last.lines().find_map(no_note) {
+        Some(why) => Ok(format!("no note: {why}")),
         None => Err(format!(
-            "this change brings no new file in {dir}/; add one, or end a commit message with `Note: none, WHY` if nobody would see a difference"
+            "this change brings no new note in {dir}/; add one, or put a line `Note: none, WHY` in the message of its last commit if nobody would see a difference"
         )),
     })
 }
@@ -466,7 +523,7 @@ pub fn changelog(entries: &[Entry], channel: &str) -> String {
         let version = Version::parse(&version).map(|v| v.base().to_string()).unwrap_or(version);
         let build = e.build.as_ref().filter(|b| **b != version).map(|b| format!(" ({b})")).unwrap_or_default();
         let day = e.at.split('T').next().unwrap_or("");
-        parts.push(format!("## {version}{build}, {day}\n\n{}\n", text(&notes, "-", None)));
+        parts.push(format!("## {version}{build}, {day}\n\n{}\n", fit(&notes, "-", None).0));
     }
     parts.reverse();
     parts.join("\n")
