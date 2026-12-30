@@ -99,7 +99,8 @@ pull requests are read with gh, and a release is refused when they cannot be rea
 `verify` warns about a release superseded within a week of its tag.
 
 Every plan with outward steps refuses to run from a dirty tree or a detached HEAD, and
-while the remote cannot be read. Read-only commands work offline and say the remote
+while the remote cannot be read. A staging or prod deploy also needs a checkout that is on
+the remote's `main` or a release line, since the deploy's scripts come from it. Read-only commands work offline and say the remote
 state is unverified.
 
 `edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]` requires a clean
@@ -260,6 +261,7 @@ so an edit between dry run and apply invalidates the receipt.
   Edition does not redact it.
 - Trusting a group-writable directory (`[run] trust_group_writable`) lets any member of
   that group replace the tools Edition runs.
+- The same goes for a group-writable directory that holds a git configuration file.
 - Pending outcomes (`.edition/pending/`) are editable by processes running as the same
   user.
 - A crash can leave a step recorded as `unknown`, which needs operator judgment at

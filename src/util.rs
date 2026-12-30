@@ -278,25 +278,32 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// Removes credentials from any URL in `text`: userinfo (`user:token@`) after `://` and
 /// query strings or fragments. Used for everything Edition prints, records or emits;
 /// the full value is kept only for hashing and execution.
+///
+/// A password may hold almost any character, a comma or a bracket included, so only what
+/// ends that part of a URL for git ends it here. Too much may go, never too little.
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {
         out.push_str(&rest[..i + 3]);
-        let after = &rest[i + 3..];
-        let end =
-            after.find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '>' | ',')).unwrap_or(after.len());
-        let token = &after[..end];
-        let auth_end = token.find('/').unwrap_or(token.len());
-        let mut t = match token[..auth_end].rfind('@') {
-            Some(at) => token[at + 1..].to_string(),
-            None => token.to_string(),
-        };
-        if let Some(q) = t.find(['?', '#']) {
-            t.truncate(q);
+        rest = &rest[i + 3..];
+        let blank = |c: char| c.is_whitespace() || c.is_control();
+        let quote = |c: char| blank(c) || matches!(c, '\'' | '"' | '>');
+        let mut end = rest.find(|c: char| blank(c) || matches!(c, '/' | '?' | '#')).unwrap_or(rest.len());
+        // `a@h,https://...`: the slash found is the next URL's.
+        if rest[..end].ends_with(':') && rest[end..].starts_with("//") {
+            end -= 1;
         }
-        out.push_str(&t);
-        rest = &after[end..];
+        let host = rest[..end].rfind('@').map_or(0, |at| at + 1);
+        out.push_str(&rest[host..end]);
+        rest = &rest[end..];
+        let path = rest.find(|c: char| quote(c) || matches!(c, '?' | '#')).unwrap_or(rest.len());
+        let path = rest.find("://").map_or(path, |next| next.min(path));
+        out.push_str(&rest[..path]);
+        rest = &rest[path..];
+        if rest.starts_with(['?', '#']) {
+            rest = &rest[rest.find(quote).unwrap_or(rest.len())..];
+        }
     }
     out.push_str(rest);
     out
@@ -417,6 +424,13 @@ mod tests {
         assert_eq!(redact("git@host:o/n.git"), "git@host:o/n.git");
         assert_eq!(redact("'https://a:b@h/p' and https://c@d/e"), "'https://h/p' and https://d/e");
         assert_eq!(redact("no urls here"), "no urls here");
+        for secret in ["pa,ss", "pa)ss", "pa'ss", "pa\"ss", "pa>ss", "p@ss", "(p"] {
+            let url = format!("to https://me:{secret}@host/o/n.git, then (https://me:{secret}@h)");
+            assert_eq!(redact(&url), "to https://host/o/n.git, then (https://h)", "{secret}");
+        }
+        assert_eq!(redact("https://a@h,https://u:p@i/x,https://u:p@j"), "https://h,https://i/x,https://j");
+        assert_eq!(redact("https://h/a,b?token=c,d)e f"), "https://h/a,b f");
+        assert_eq!(redact("(see https://h/p), \"https://h/q\""), "(see https://h/p), \"https://h/q\"");
     }
 
     #[test]

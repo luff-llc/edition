@@ -29,8 +29,19 @@ pub const TOOL_VARS: &[&str] = &[
 ];
 
 /// Configuration forced on every git call.
-pub const SAFE_CONFIG: &[&str] =
-    &["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
+///
+/// A bare repository's files can be committed as ordinary files, settings that run programs
+/// included, so git takes one only from a `.git`, which cannot be.
+pub const SAFE_CONFIG: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "safe.bareRepository=explicit",
+];
 
 /// One setting as git reports it: `(scope, origin file if any, key, value)`.
 pub type ConfigSetting = (String, Option<String>, String, String);
@@ -51,6 +62,9 @@ pub fn tool_env(path: &str, declared: &[String]) -> Vec<(String, String)> {
         }
     }
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    // Local replacements and grafts change what git shows, never what a push sends.
+    env.push(("GIT_NO_REPLACE_OBJECTS".into(), "1".into()));
+    env.push(("GIT_GRAFT_FILE".into(), "/dev/null".into()));
     env.push(("LC_ALL".into(), "C".into()));
     env
 }
@@ -257,6 +271,11 @@ impl Git {
     /// Streams the raw bytes of each blob, in order, through `each(oid, size, reader)`, with
     /// `git cat-file --batch`: no filters or conversions, and never a lazy fetch.
     pub fn cat_blobs(&self, oids: &[String], each: &mut BlobSink<'_>) -> Result<(), String> {
+        self.cat_objects("blob", oids, each)
+    }
+
+    /// `cat_blobs` for objects of any one `kind` (`blob`, `commit`, `tag`).
+    pub fn cat_objects(&self, kind: &str, oids: &[String], each: &mut BlobSink<'_>) -> Result<(), String> {
         use std::io::{BufRead, Read, Write};
         use std::process::Stdio;
         if oids.is_empty() {
@@ -285,9 +304,12 @@ impl Git {
                 break;
             }
             let parts: Vec<&str> = header.trim_end().split(' ').collect();
-            let [oid, "blob", size] = parts.as_slice() else {
-                result = Err(format!("object {want} is not a blob here ({})", header.trim_end()));
-                break;
+            let (oid, size) = match parts.as_slice() {
+                [oid, k, size] if *k == kind => (oid, size),
+                _ => {
+                    result = Err(format!("object {want} is not a {kind} here ({})", header.trim_end()));
+                    break;
+                }
             };
             let size: u64 = size.parse().map_err(|_| "unexpected git cat-file output".to_string())?;
             let mut body = (&mut out).take(size);
@@ -425,6 +447,11 @@ impl Git {
 
     /// Runs git with `input` on standard input.
     pub fn run_input(&self, args: &[&str], input: &str) -> Result<String, String> {
+        Ok(String::from_utf8_lossy(&self.run_input_bytes(args, input)?).trim().to_string())
+    }
+
+    /// `run_input`, keeping the output's exact bytes.
+    pub fn run_input_bytes(&self, args: &[&str], input: &str) -> Result<Vec<u8>, String> {
         use std::io::Write;
         let mut child = self
             .command(args)
@@ -433,8 +460,12 @@ impl Git {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot run git: {e}"))?;
-        child.stdin.take().ok_or("no stdin for git")?.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+        let mut stdin = child.stdin.take().ok_or("no stdin for git")?;
+        let input = input.as_bytes().to_vec();
+        // Written beside the read: git may answer before it has read everything.
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let written = writer.join().map_err(|_| "writing to git failed".to_string())?;
         if !out.status.success() {
             return Err(crate::util::redact(&format!(
                 "git {} failed: {}",
@@ -442,7 +473,8 @@ impl Git {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        written.map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        Ok(out.stdout)
     }
 
     /// Git's object hash of `text` (as a blob). Used for receipts and the ledger chain.

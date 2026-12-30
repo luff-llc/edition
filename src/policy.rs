@@ -278,8 +278,16 @@ pub fn pins(l: &Loaded, git: &Git, rev: Option<&str>, online: bool) -> Vec<PinSt
                 continue;
             }
         };
-        let found = pat.find_all(&text, None);
-        let Some((_, value)) = found.first() else {
+        // Edition cannot tell a comment from what the build reads, so all of them must agree.
+        let mut found = pat.values(&text);
+        found.sort();
+        found.dedup();
+        if found.len() > 1 {
+            st.problem = Some(format!("{} names more than one: {}", p.file, found.join(", ")));
+            out.push(st);
+            continue;
+        }
+        let Some(value) = found.first() else {
             st.problem = Some(format!("pattern `{}` not found in {}", p.pattern, p.file));
             out.push(st);
             continue;
@@ -296,8 +304,18 @@ pub fn pins(l: &Loaded, git: &Git, rev: Option<&str>, online: bool) -> Vec<PinSt
             out.push(st);
             continue;
         }
-        let Some(commit) = rg.resolve(value) else {
-            st.problem = Some(format!("{value} is not a commit in {}", path.display()));
+        // A branch, or any other name that moves, pins nothing.
+        let by_tag = pat.var() == "tag";
+        let resolved = if by_tag {
+            rg.resolve(&format!("refs/tags/{value}"))
+        } else {
+            let id = value.to_ascii_lowercase();
+            let hex = id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit());
+            rg.resolve(value).filter(|c| hex && c.starts_with(&id))
+        };
+        let Some(commit) = resolved else {
+            let what = if by_tag { "tag" } else { "commit id" };
+            st.problem = Some(format!("{value} is not a {what} in {}", path.display()));
             out.push(st);
             continue;
         };
@@ -315,6 +333,7 @@ pub fn pins(l: &Loaded, git: &Git, rev: Option<&str>, online: bool) -> Vec<PinSt
             .iter()
             .filter(|(n, c)| {
                 c == &commit
+                    && (!by_tag || n == value)
                     && final_t.matches(n).is_some_and(|caps| {
                         Template::get(&caps, "version")
                             .and_then(|v| Version::parse(v).ok())
@@ -383,7 +402,10 @@ pub fn check_tier(
                     if git.is_ancestor(commit, tip) { ", an older main commit" } else { ", which is not on main" }
                 )),
             }
-            v.version = agreed_version(l, git, Some(commit)).ok().flatten();
+            match agreed_version(l, git, Some(commit)) {
+                Ok(version) => v.version = version,
+                Err(e) => v.violations.push(format!("{}: {e}", crate::util::short(commit))),
+            }
         }
         Tier::Prod => {
             // Classify against local and remote tags; presence on the remote is checked below.

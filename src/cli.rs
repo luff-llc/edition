@@ -189,6 +189,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
     if let Some(r) = &o.root {
         let dir = crate::util::resolve_path(&cwd, r);
         l.root = dir.canonicalize().map_err(|e| format!("--root {}: {e}", dir.display()))?;
+        l.check_run_path()?;
     }
     if o.pos.first().is_some_and(|cmd| cmd == "parity") {
         return match o.pos.as_slice() {

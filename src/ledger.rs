@@ -333,10 +333,10 @@ pub fn build_to_move(entries: &[Entry], platform: &str, channel: &str, commit: &
     build.filter(|_| !here)
 }
 
-/// The latest successful deploy to each channel.
+/// What each channel holds: the latest deploy that reached it, whatever a later step did.
 pub fn current_by_channel(entries: &[Entry]) -> Vec<(String, &Entry)> {
     let mut out: Vec<(String, &Entry)> = Vec::new();
-    for e in entries.iter().filter(|e| e.action == "deploy" && e.result == "ok") {
+    for e in entries.iter().filter(|e| e.shipped()) {
         if let Some(ch) = &e.channel {
             out.retain(|(c, _)| c != ch);
             out.push((ch.clone(), e));

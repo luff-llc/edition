@@ -52,9 +52,8 @@ pub fn release_version(l: &Loaded, id: &str) -> Option<crate::version::Version> 
 
 /// Runs `concordance track <catalog> --format json` into a temporary file and parses it.
 pub fn releases(l: &Loaded) -> Result<Vec<Release>, String> {
-    let c = l.cfg.concordance.as_ref().ok_or("no [concordance] table")?;
     let dir = catalog_dir(l).ok_or("no catalog")?;
-    track(Command::new(l.expand(&c.bin)), &dir)
+    track(command(l)?, &dir)
 }
 
 fn track<T: serde::de::DeserializeOwned>(mut cmd: Command, dir: &Path) -> Result<Vec<T>, String> {
@@ -240,11 +239,18 @@ pub fn record(l: &Loaded, u: &Upload) -> Result<(), String> {
     Err(crate::util::redact(&format!("{}: {}", u.what, String::from_utf8_lossy(&out.stderr).trim())))
 }
 
-/// Concordance, with the cleared environment every configured command gets.
+/// Concordance, with the cleared environment every configured command gets. Commands that
+/// only read run it unasked, on whatever branch is checked out, so it is a program named
+/// `concordance` that this machine has, never one the checkout brings.
 fn command(l: &Loaded) -> Result<Command, String> {
     let c = l.cfg.concordance.as_ref().ok_or("no [concordance] table")?;
     let path = l.run_path();
-    let mut cmd = Command::new(crate::steps::resolve_program(&l.expand(&c.bin), &l.root, &path)?);
+    let program = crate::steps::resolve_program(&l.expand(&c.bin), &l.root, &path)?;
+    if program.file_name().is_none_or(|n| n != "concordance") {
+        return Err(format!("[concordance] bin must name a program called `concordance`, not {}", program.display()));
+    }
+    crate::config::outside_checkout(&l.root, &program).map_err(|e| format!("[concordance] bin: {e}"))?;
+    let mut cmd = Command::new(program);
     cmd.current_dir(&l.root).env_clear().env("PATH", &path);
     for key in crate::steps::BASE_VARS {
         if let Some(value) = std::env::var_os(key) {

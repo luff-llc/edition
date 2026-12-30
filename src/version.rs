@@ -259,6 +259,18 @@ impl FilePattern {
         None
     }
 
+    /// Every value in `text`, all of a line's included.
+    pub fn values(&self, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for mut line in text.lines() {
+            while let Some((a, b)) = self.find_in_line(line) {
+                out.push(line[a..b].to_string());
+                line = &line[b..];
+            }
+        }
+        out
+    }
+
     /// Every match in `text` (after the line equal to `after`, first match only, when given).
     /// Returns `(line number, value)`.
     pub fn find_all(&self, text: &str, after: Option<&str>) -> Vec<(usize, String)> {

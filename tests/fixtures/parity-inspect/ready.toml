@@ -1,7 +1,7 @@
 product = "example"
 
 [concordance]
-bin = "./fake-concordance"
+bin = "../bin/concordance"
 catalog = "catalog"
 release = "example-{version}"
 

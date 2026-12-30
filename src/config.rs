@@ -371,7 +371,9 @@ pub const LOCAL_FILE: &str = ".edition/local.toml";
 
 /// Reads `.edition/local.toml`, if present. The file and its directory must be owned by
 /// the current user, not be links, and not be writable by group or others.
-pub fn load_local(root: &Path) -> Result<Option<LocalCfg>, String> {
+///
+/// `path_of_git` is where git is taken from to ask whether it would commit the file.
+pub fn load_local(root: &Path, path_of_git: &str) -> Result<Option<LocalCfg>, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let path = root.join(LOCAL_FILE);
     let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(None) };
@@ -391,7 +393,8 @@ pub fn load_local(root: &Path) -> Result<Option<LocalCfg>, String> {
         }
     }
     // It holds this machine's settings only: refuse it if git would commit it.
-    let git = crate::git::Git::new(root);
+    crate::steps::resolve_program("git", root, path_of_git)?;
+    let git = crate::git::Git::with_env(root, path_of_git, &[]);
     if git.is_repo() {
         if git.is_tracked(LOCAL_FILE) {
             return Err(format!(
@@ -630,6 +633,24 @@ pub fn current_uid() -> Result<u32, String> {
     .clone()
 }
 
+/// Refuses a program, or a directory of them, that is part of the checkout `root` is in.
+/// Edition runs git, gh and Concordance unasked, on whatever branch is checked out, so what
+/// a branch brings along must never be one of them.
+pub fn outside_checkout(root: &Path, program: &Path) -> Result<(), String> {
+    let real = |p: &Path| p.canonicalize().map_err(|e| format!("{}: {e}", p.display()));
+    let root = real(root)?;
+    let checkout = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root);
+    // Both where the name is and where it leads: a link in the checkout can name any program.
+    let named = real(program.parent().unwrap_or(program))?;
+    if named.starts_with(checkout) || real(program)?.starts_with(checkout) {
+        return Err(format!(
+            "{} is inside this checkout; Edition runs only programs from outside it",
+            program.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Why a directory failed the `run.path` rule.
 #[derive(Debug)]
 enum Untrusted {
@@ -679,6 +700,15 @@ fn trusted_dir(
         }
     }
     Ok(())
+}
+
+/// `path` when it has a directory and none is inside the checkout `root` is in.
+fn outside_dirs(root: &Path, path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("none of its directories exists or may be used".into());
+    }
+    path.split(':').try_for_each(|d| outside_checkout(root, Path::new(d)))?;
+    Ok(path.to_string())
 }
 
 /// The checked `PATH`, the group-writable directories it trusts, and the default
@@ -827,8 +857,13 @@ impl Loaded {
             local_dirs: Vec::new(),
         };
         loaded.validate()?;
-        let local = load_local(&loaded.root)?.unwrap_or_default();
         let mut trust = loaded.cfg.run.trust_group_writable.clone();
+        // Before the local file is trusted, git comes only from directories that pass without it.
+        let before = checked_run_path(loaded.cfg.run.path.as_deref(), &trust)
+            .or_else(|_| checked_run_path(None, &trust))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let before = outside_dirs(&loaded.root, &before.path).unwrap_or_default();
+        let local = load_local(&loaded.root, &before)?.unwrap_or_default();
         trust.extend(local.run.trust_group_writable.iter().cloned());
         let rp =
             checked_run_path(loaded.cfg.run.path.as_deref(), &trust).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -848,6 +883,7 @@ impl Loaded {
         loaded.local_dirs =
             pre.path.split(':').chain(post.path.split(':')).filter(|d| !d.is_empty()).map(str::to_string).collect();
         loaded.run_path = dirs.join(":");
+        loaded.check_run_path()?;
         let mut trusted = rp.trusted;
         for t in pre.trusted.into_iter().chain(post.trusted) {
             if !trusted.contains(&t) {
@@ -857,6 +893,14 @@ impl Loaded {
         loaded.trusted_dirs = trusted;
         loaded.skipped_dirs = rp.skipped_group;
         Ok(loaded)
+    }
+
+    /// Refuses a run path that has no directory left (the system would then look in the
+    /// current one) or has one inside the checkout. Asked again when `--root` moves the root.
+    pub fn check_run_path(&self) -> Result<(), String> {
+        outside_dirs(&self.root, &self.run_path)
+            .map(|_| ())
+            .map_err(|e| format!("{}: [run] path: {e}", self.path.display()))
     }
 
     fn validate(&self) -> Result<(), String> {

@@ -150,6 +150,32 @@ impl Ctx {
         p
     }
 
+    /// HEAD's commit and where the remote has it: on main, on a release line, or as the
+    /// commit being deployed. Anything else is a branch nobody merged.
+    fn merged_checkout(&self, view: &RemoteView, deployed: &str) -> Result<String, String> {
+        let head = self.git.resolve("HEAD").ok_or("there is no commit yet")?;
+        let l = &self.l;
+        let merged = view
+            .branches
+            .iter()
+            .filter(|(name, _)| {
+                let line = l.line_branch.matches(name);
+                let line = line.as_deref().and_then(|c| crate::version::Template::get(c, "line"));
+                *name == l.cfg.main || line.is_some_and(|line| parse_line(line).is_ok())
+            })
+            .find(|(_, tip)| self.git.is_ancestor(&head, tip));
+        match merged {
+            Some((name, _)) => Ok(format!("{head} on {name}")),
+            None if head == deployed => Ok(format!("{head}, the deployed commit")),
+            None => Err(format!(
+                "this checkout ({}) is on neither {}/{} nor a release line, and its scripts and rules would run the deploy; check out one of them (fetch first if it moved)",
+                short(&head),
+                l.cfg.remote,
+                l.cfg.main
+            )),
+        }
+    }
+
     fn input_problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         if !valid_actor(&self.by) {
@@ -669,7 +695,8 @@ pub fn status(c: &Ctx) -> Res {
                     (Tier::Staging, Some(_)) => ", behind main",
                     _ => "",
                 };
-                format!("{} ({}) {}{freshness}", e.ref_, short(&e.commit), e.at)
+                let failed = if e.result == "ok" { "" } else { ", a step after the deploy failed" };
+                format!("{} ({}) {}{freshness}{failed}", e.ref_, short(&e.commit), e.at)
             })
             .unwrap_or_else(
                 || if ch.tier == Tier::Dev { "not recorded (dev)".into() } else { "nothing recorded".into() },
@@ -1604,6 +1631,15 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     if !valid_commit(&commit) || c.git.resolve(&commit).is_none() {
         return refuse(&[format!("{} is not in this clone; fetch first", short(&commit))]);
     }
+    // The channel's command, its checks' configuration and the rules themselves come from this
+    // checkout, so it must be one that was merged.
+    let mut checkout = None;
+    if !dev {
+        match c.merged_checkout(&view, &commit) {
+            Ok(at) => checkout = Some(at),
+            Err(e) => problems.push(e),
+        }
+    }
     let mut verdict = policy::check_tier(l, &c.git, &view, ch.tier, ch.allow_prerelease, r, &commit);
     problems.extend(verdict.violations.clone());
     if [ch.run.join(" "), ch.probe.join(" "), ch.target.clone()].iter().any(|t| t.contains(crate::config::TODO_MARK)) {
@@ -1752,6 +1788,10 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     }
     if let Some(a) = &c.approved_by {
         plan.fact("approved-by", a);
+    }
+    if let Some(at) = &checkout {
+        plan.fact("checkout", at);
+        gate_evidence.push(format!("run from checkout {at}"));
     }
     if l.cfg.notes.is_some() {
         plan.fact("notes", &notes);
@@ -1937,6 +1977,13 @@ pub fn promote(c: &Ctx, from: &str, to: &str) -> Res {
     let Some((_, held)) = current.iter().find(|(n, _)| n == from) else {
         return refuse(&[format!("the ledger records nothing on {from}")]);
     };
+    if held.result != "ok" {
+        return refuse(&[format!(
+            "{from} holds {} ({}), and a step after that deploy failed; deploy it there again before it moves on",
+            held.ref_,
+            short(&held.commit)
+        )]);
+    }
     let to_ch = l.cfg.channels.get(to).ok_or_else(|| format!("no channel `{to}`"))?;
     let r = match to_ch.tier {
         Tier::Prod => {

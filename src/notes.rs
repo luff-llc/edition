@@ -336,8 +336,15 @@ pub fn bundle(
         let here = before.iter().find(|(e, _, _)| e.channel.as_deref() == Some(channel));
         let note = note(l, &text, !before.is_empty());
         let was_feature = before.iter().any(|(_, kind, _)| *kind == Kind::Feature);
-        if let Some(n) = note.as_ref().ok().filter(|n| n.kind == Kind::Feature || was_feature) {
-            features.insert(name.clone(), n.clone());
+        match &note {
+            Ok(n) if n.kind == Kind::Feature || was_feature => drop(features.insert(name.clone(), n.clone())),
+            // A file that cannot be read any more still marks the feature that went out.
+            Err(_) if was_feature => {
+                let was = before.iter().map(|(_, _, text)| text.to_string()).next_back().unwrap_or_default();
+                let n = Note { kind: Kind::Better, note: was, item: None, version: None, platforms: None };
+                features.insert(name.clone(), n);
+            }
+            _ => {}
         }
         match (note, here) {
             (Ok(n), _) if !n.is_for(platform) => {}
@@ -388,6 +395,9 @@ pub fn bundle(
     let mut refused = Vec::new();
     if here().any(|e| e.commit == commit) {
         return Ok(Bundle { new, refused, reworded });
+    }
+    if !version.is_empty() && ch.is_some_and(|c| c.tier != Tier::Dev) {
+        base(version).map_err(one)?;
     }
     // The version of an entry that shipped under a final tag.
     let final_tag = |e: &Entry| {

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-fixture=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+fixture=$(CDPATH='' cd -- "$(dirname "$0")/../app" && pwd -P)
 fail() { echo "unexpected Concordance invocation: $*" >&2; exit 64; }
 
 [ "$2" = "$fixture/catalog" ] || fail "$@"
