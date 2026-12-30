@@ -161,6 +161,9 @@ a target, the platform it ships, the checks it needs, and the command that perfo
 - **From a merged checkout.** The channel's command, its scripts and the rules come from the
   checkout, not from the commit it deploys. So a staging or prod deploy is refused unless HEAD
   is on the remote's `main` or on a release line, and the ledger entry's evidence names it.
+  The checkout does not say what those are: main is `origin/main`, or what
+  `.edition/local.toml` names, and the release line template must be the one in
+  `edition.toml` at main's tip.
 - **Production takes releases.** A prod channel takes a tag named explicitly
   (`refs/tags/v1.4.0`, or `v1.4.0` when no branch has that name); a branch or a bare
   commit is refused even when a release tag points at it. The tag must be on the remote,
@@ -299,6 +302,9 @@ path_append = []
 trust_group_writable = []
 ```
 
+`remote` and `main` at the top of the same file name the remote and branch this machine
+takes as main for deploys, when they are not `origin` and `main`.
+
 The entries follow exactly the same directory rule as `[run] path`, with this file's
 `trust_group_writable` added to the committed one; a failing entry refuses the
 configuration. The file and `.edition/` must be owned by the user, not be links, and not
@@ -363,13 +369,14 @@ Edition's own git and gh calls, read-only or outward, are bound the same way:
   there. A group-writable directory is not refused: Homebrew's `etc` is one.
 - Every git call forces `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
   `protocol.ext.allow=never` and `safe.bareRepository=explicit` (so a bare repository
-  committed as files is never read), ignores replaced objects and grafts, and names its
+  committed as files is never read; it needs git 2.38 or newer), ignores replaced objects and grafts, and names its
   subcommand explicitly.
 - **Nothing from the checkout.** `status`, `notes`, `verify` and the other commands that only
   read run git, gh and Concordance on whatever branch is checked out. Those programs never
-  come from the checkout: a `[run] path` directory inside it, or a path with no directory
-  left, refuses the configuration, and `[concordance] bin` must be a program named
-  `concordance` outside it. Concordance gets the cleared environment too. `edition reuse key`
+  come from the checkout: a `[run] path` directory inside it (compared by device and inode,
+  not by name), or a path with no directory left, refuses the configuration. `concordance`
+  is found on that path like git, and `edition.toml` cannot name another. Edition does not
+  read an `edition.toml` that another user owns or everyone can write. Concordance gets the cleared environment too. `edition reuse key`
   does run the `[reuse]` probes, as `edition reuse` would with the same command.
 - When a plan is made, the remote is resolved to its effective fetch and push URLs (after
   `insteadOf`, `pushInsteadOf` and `pushurl`). Reads, re-checks and pushes use those URLs,
@@ -719,10 +726,10 @@ offset. Edition never reads it back.
 | `[checks.C] kind`, `run`, `env`, `history`, `note` | `command` or `parity`; whether the check sees git history |
 | `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version |
 | `[repos.R] path`, `remote`, `final_tag` | another repository that pins point into |
-| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency |
+| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency; wherever the file has the text before the placeholder, comments included, the same plain value must follow |
 | `[remotes.R] public` | marks a remote for the content check |
 | `[content] deny`, `allow_paths`, `action` | the content check's patterns (`<word>` matches one word), exempt path globs, `block` (default) or `report` |
-| `[concordance] catalog`, `release`, `bin` | the Concordance catalog; the release id template (`{version}`); the program, named `concordance` and outside the checkout |
+| `[concordance] catalog`, `release` | the Concordance catalog; the release id template (`{version}`). The program is the `concordance` on the run path |
 | `[concordance.roots]` | checkout paths keyed by Concordance platform ID, relative to the repository root or absolute. `edition parity inspect <version>` requires an entry for each platform in the release’s builds. It runs `concordance validate --require-roots` with all configured roots, then reports catalog readiness and the reasons for open items. |
 | `[vars] NAME` | values for `{var.NAME}`; an empty value must come from `EDITION_VAR_NAME` on the machine and is treated as secret |
 | `[run] path` | `PATH` for every command Edition runs, including git and gh: absolute directories, or under `~/` (which needs an absolute, colon-free `HOME`); each is canonicalized and missing ones are dropped. The entry and every ancestor up to `/` must be owned by root or the current user; none may be writable by others (an ancestor may be, if sticky); none may be group-writable (an ancestor may be, if sticky) unless its exact canonical path is in `trust_group_writable`. A configured entry that fails refuses the configuration; the built-in default skips such directories, and a program that is then not found is reported with the skipped group-writable directories |

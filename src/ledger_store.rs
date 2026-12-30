@@ -153,7 +153,6 @@ impl<'a> Store<'a> {
             None => tip.to_string(),
         };
         let listed = self.git.run(&["log", "--first-parent", "--reverse", "--format=%H %P", &range, "--"])?;
-        let mut listed = listed.lines().map(str::trim_end);
         let out = self.git.run_bytes(&[
             "log",
             "--first-parent",
@@ -172,11 +171,7 @@ impl<'a> Store<'a> {
         ])?;
         let out = String::from_utf8(out).map_err(|_| bad(tip, "the ledger's history is not UTF-8 text"))?;
         let mut first = true;
-        for rec in out.split('\u{1e}').skip(1) {
-            let (head, diff) = rec.split_once('\n').unwrap_or((rec, ""));
-            if listed.next() != Some(head.trim_end()) {
-                return Err(bad(tip, "a commit's text does not match the list of commits"));
-            }
+        for (head, diff) in records(&out, &listed).map_err(|e| bad(tip, e))? {
             let mut ids_in_head = head.split(' ').filter(|x| !x.is_empty());
             let c = ids_in_head.next().unwrap_or("").to_string();
             let parents: Vec<&str> = ids_in_head.collect();
@@ -261,9 +256,6 @@ impl<'a> Store<'a> {
                 whole.push_str(line);
                 whole.push('\n');
             }
-        }
-        if listed.next().is_some() {
-            return Err(bad(tip, "a commit is missing from the ledger's history"));
         }
         if whole != self.exact_text(tip).map_err(|e| bad(tip, &e))? {
             return Err(bad(tip, "its ledger is not the entries its history adds"));
@@ -379,5 +371,36 @@ impl<'a> Store<'a> {
             .lines()
             .map(|c| (c.to_string(), self.text_at(c)))
             .collect()
+    }
+}
+
+/// Each commit's `HASH PARENTS` line and diff from a `git log -p` stream whose records start
+/// with a separator byte. The text of a diff can hold that byte too, so the records must be
+/// exactly the commits `listed`, in order.
+fn records<'a>(stream: &'a str, listed: &str) -> Result<Vec<(&'a str, &'a str)>, &'static str> {
+    let records: Vec<(&str, &str)> =
+        stream.split('\u{1e}').skip(1).map(|r| r.split_once('\n').unwrap_or((r, ""))).collect();
+    if !records.iter().map(|(head, _)| head.trim_end()).eq(listed.lines().map(str::trim_end)) {
+        return Err("its commits' text does not match the list of commits");
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::records;
+
+    #[test]
+    fn the_stream_holds_exactly_the_listed_commits() {
+        let stream = "\u{1e}aa \n+one\n\u{1e}bb aa\n+two\n";
+        assert_eq!(records(stream, "aa\nbb aa"), Ok(vec![("aa ", "+one\n"), ("bb aa", "+two\n")]));
+        for (what, stream, listed) in [
+            ("a commit made up in the text", "\u{1e}aa\n+one\n\u{1e}bb aa\n+two\n", "aa"),
+            ("a commit left out", "\u{1e}aa\n+one\n", "aa\nbb aa"),
+            ("another commit", "\u{1e}aa\n+one\n\u{1e}cc aa\n", "aa\nbb aa"),
+            ("another order", "\u{1e}bb aa\n\u{1e}aa\n", "aa\nbb aa"),
+        ] {
+            assert!(records(stream, listed).is_err(), "{what}");
+        }
     }
 }

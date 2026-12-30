@@ -8,25 +8,25 @@
 #[macro_export]
 macro_rules! say {
     () => { println!() };
-    ($($t:tt)*) => { println!("{}", $crate::util::redact(&format!($($t)*))) };
+    ($($t:tt)*) => { println!("{}", $crate::util::printable(&format!($($t)*))) };
 }
 
 /// Prints a line to standard error with URL credentials removed.
 #[macro_export]
 macro_rules! warn {
-    ($($t:tt)*) => { eprintln!("{}", $crate::util::redact(&format!($($t)*))) };
+    ($($t:tt)*) => { eprintln!("{}", $crate::util::printable(&format!($($t)*))) };
 }
 
 /// Prints text without a newline to standard output with URL credentials removed.
 #[macro_export]
 macro_rules! say_raw {
-    ($($t:tt)*) => { print!("{}", $crate::util::redact(&format!($($t)*))) };
+    ($($t:tt)*) => { print!("{}", $crate::util::printable(&format!($($t)*))) };
 }
 
 /// Prints text without a newline to standard error with URL credentials removed.
 #[macro_export]
 macro_rules! warn_raw {
-    ($($t:tt)*) => { eprint!("{}", $crate::util::redact(&format!($($t)*))) };
+    ($($t:tt)*) => { eprint!("{}", $crate::util::printable(&format!($($t)*))) };
 }
 
 use std::path::{Path, PathBuf};
@@ -273,6 +273,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// What Edition prints: without credentials, and with control characters written out, since
+/// a commit subject or a file's line could otherwise drive the terminal.
+pub fn printable(text: &str) -> String {
+    let text = redact(text);
+    if !text.contains(|c: char| c.is_control() && !"\n\t".contains(c)) {
+        return text;
+    }
+    let shown = |c: char| if c.is_control() && !"\n\t".contains(c) { c.escape_default().to_string() } else { c.into() };
+    text.chars().map(shown).collect()
 }
 
 /// Removes credentials from any URL in `text`: userinfo (`user:token@`) after `://` and

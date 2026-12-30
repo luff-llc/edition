@@ -57,6 +57,11 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// `[run]` with `bins` before the system's directories.
+pub fn run_path(bins: &Path) -> String {
+    format!("\n[run]\npath = \"{}:/usr/bin:/bin\"\n", bins.display())
+}
+
 pub const NOW: &str = "2026-11-23T12:00:00Z";
 
 /// Moves a receipt's expiry into the past by editing the state file, standing in for

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{edition_env, tmp, Out};
+use common::{edition_env, run_path, tmp, Out};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,10 @@ fn fixture() -> PathBuf {
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity-inspect"), &app);
     fs::create_dir(root.join("bin")).expect("create program directory");
     fs::rename(app.join("concordance"), root.join("bin/concordance")).expect("move the program out");
+    for name in ["ready.toml", "missing-root.toml"] {
+        let text = fs::read_to_string(app.join(name)).expect("read configuration");
+        fs::write(app.join(name), text + &run_path(&root.join("bin"))).expect("write configuration");
+    }
     app
 }
 

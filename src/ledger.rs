@@ -314,14 +314,16 @@ pub fn append(git: &Git, path: &Path, e: &Entry) -> Result<Entry, String> {
 }
 
 /// The next build number for a platform whose builds the ledger counts: above every
-/// number any entry has used or claimed, whatever became of it, and above `after`.
-pub fn next_build(entries: &[Entry], platform: &str, after: u64) -> u64 {
+/// number any entry has used or claimed, whatever became of it, and above `after`. An
+/// error when an entry holds the highest number there is.
+pub fn next_build(entries: &[Entry], platform: &str, after: u64) -> Result<u64, String> {
     entries
         .iter()
         .filter(|e| e.platform.as_deref() == Some(platform))
         .filter_map(|e| e.build.as_deref()?.parse::<u64>().ok())
         .fold(after, u64::max)
-        .saturating_add(1)
+        .checked_add(1)
+        .ok_or(format!("a ledger entry holds build {} for {platform}, and no number is above it", u64::MAX))
 }
 
 /// The build another channel of the platform already got from this commit and `channel`

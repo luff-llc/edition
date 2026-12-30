@@ -561,15 +561,14 @@ fn rc_numbers_compare_numerically() {
 #[test]
 fn concordance_builds_must_match_the_ledger() {
     let root = tmp("concordance-bin");
-    let fake = root.join("concordance");
     executable(
         &root,
         "concordance",
         "#!/bin/sh\n[ \"$1\" = log ] && exit 0\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"0.6.0\",\"state\":\"candidate\",\"builds\":{\"ios\":\"41\"},\"carries\":[{\"id\":\"sync.join\",\"ready\":true},{\"id\":\"bug.x\",\"ready\":false}]}]}' > \"$out\"\n",
     );
     let cfg = format!(
-        "{BASE_CONFIG}\n[concordance]\ncatalog = \"spec/app\"\nbin = \"{}\"\n\n[channels.testflight-internal]\ntier = \"staging\"\nkind = \"testflight\"\ntarget = \"internal\"\nplatform = \"ios\"\nrun = [\"true\"]\n\n[platforms.ios]\n",
-        fake.display()
+        "{BASE_CONFIG}\n[concordance]\ncatalog = \"spec/app\"\n\n[channels.testflight-internal]\ntier = \"staging\"\nkind = \"testflight\"\ntarget = \"internal\"\nplatform = \"ios\"\nrun = [\"true\"]\n\n[platforms.ios]\n{}",
+        run_path(&root)
     );
     let (_r, work) = project("concordance", &cfg, "0.6.0-dev");
 
@@ -605,16 +604,15 @@ fn concordance_builds_must_match_the_ledger() {
 }
 
 /// A fake `concordance` whose `track` reports release 1.2.0 with the given readiness.
-fn fake_concordance(dir: &Path, all_ready: bool) -> PathBuf {
+fn fake_concordance(dir: &Path, all_ready: bool) {
     let ready = if all_ready { "true" } else { "false" };
     let script = format!(
         "#!/bin/sh\n[ \"$1\" = log ] && {{ echo \"$@\" >> \"$(dirname \"$0\")/log-calls.log\"; exit 0; }}\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{{\"releases\":[{{\"id\":\"1.2.0\",\"state\":\"candidate\",\"builds\":{{}},\"carries\":[{{\"id\":\"sync.join\",\"ready\":true}},{{\"id\":\"player.handoff\",\"ready\":{ready}}}]}}]}}' > \"$out\"\n"
     );
     executable(dir, "concordance", &script);
-    dir.join("concordance")
 }
 
-fn app_config(bin: &Path) -> String {
+fn app_config(bins: &Path) -> String {
     format!(
         r#"
 product = "app"
@@ -637,7 +635,6 @@ build_pattern = "versionCode = {{build}}"
 
 [concordance]
 catalog = "spec/app"
-bin = "{}"
 
 [checks.parity]
 kind = "parity"
@@ -672,8 +669,8 @@ platform = "ios"
 checks = ["parity"]
 requires = ["testflight-external"]
 run = ["true"]
-"#,
-        bin.display()
+{}"#,
+        run_path(bins)
     )
 }
 
@@ -688,8 +685,8 @@ fn set_app_version(dir: &Path, v: &str, ios_build: u32, android_build: u32) {
 
 fn app_project(name: &str, ready: bool) -> (PathBuf, PathBuf, String) {
     let bins = tmp(&format!("{name}-bin"));
-    let bin = fake_concordance(&bins, ready);
-    let (_r, work) = project(name, &app_config(&bin), "0.0.0");
+    fake_concordance(&bins, ready);
+    let (_r, work) = project(name, &app_config(&bins), "0.0.0");
     std::fs::remove_file(work.join("Cargo.toml")).expect("rm");
     std::fs::remove_dir_all(work.join("pkg")).expect("rm");
     set_app_version(&work, "1.2.0", 51, 134);

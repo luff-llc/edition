@@ -333,6 +333,18 @@ impl Git {
         self.command(args).output().map(|o| o.status.success()).unwrap_or(false)
     }
 
+    /// Refuses a git that would ignore a setting Edition relies on without a word
+    /// (`safe.bareRepository` came with 2.38).
+    pub fn check_version(&self) -> Result<(), String> {
+        let said = self.run(&["version"])?;
+        let mut parts = said.trim_start_matches("git version ").split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        if version < (2, 38) {
+            return Err(format!("Edition needs git 2.38 or newer, and this is {said:?}"));
+        }
+        Ok(())
+    }
+
     pub fn is_repo(&self) -> bool {
         self.ok(&["rev-parse", "--git-dir"])
     }

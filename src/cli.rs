@@ -198,6 +198,7 @@ fn dispatch(o: Opts) -> Result<i32, String> {
         };
     }
     let git = Git::with_env(&l.root, &l.run_path(), &l.cfg.run.tool_env);
+    git.check_version()?;
     let by =
         o.by.clone()
             .or_else(|| std::env::var("EDITION_ACTOR").ok().filter(|s| !s.is_empty()))

@@ -150,9 +150,56 @@ impl Ctx {
         p
     }
 
+    /// Refuses a checkout that says for itself what main or a release line is: main is what
+    /// this machine knows it as, and a release line is what main's own configuration says.
+    fn same_names_as_main(&self, view: &RemoteView) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct Names {
+            #[serde(default)]
+            lines: BranchName,
+        }
+        #[derive(Default, serde::Deserialize)]
+        struct BranchName {
+            branch: Option<String>,
+        }
+        let l = &self.l;
+        let (remote, main) = &l.known_main;
+        if (&l.cfg.remote, &l.cfg.main) != (remote, main) {
+            return Err(format!(
+                "{} takes {}/{} as main, and this machine takes {remote}/{main}; if the file is right, set `remote` and `main` in {} here",
+                l.path.display(),
+                l.cfg.remote,
+                l.cfg.main,
+                crate::config::LOCAL_FILE
+            ));
+        }
+        // A file from outside this repository is one the operator chose, not the checkout.
+        let dir = l.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let there = Git::with_env(dir, &l.run_path(), &l.cfg.run.tool_env);
+        let repository = |g: &Git| g.run(&["rev-parse", "--absolute-git-dir"]).ok();
+        if repository(&there) != repository(&self.git) {
+            return Ok(());
+        }
+        let tip = view.branch(main).ok_or(format!("{remote}/{main} is not known here (fetch first)"))?;
+        let name = l.path.file_name().unwrap_or_default().to_string_lossy();
+        let text = there
+            .show(tip, &format!("./{name}"))
+            .ok_or(format!("cannot read {name} on {remote}/{main} at {} (fetch first)", short(tip)))?;
+        let names: Names = toml::from_str(&text).map_err(|e| format!("{name} on {remote}/{main}: {e}"))?;
+        let lines = names.lines.branch.unwrap_or_else(|| crate::config::Lines::default().branch);
+        if lines != l.cfg.lines.branch {
+            return Err(format!(
+                "this checkout says release lines are `{}`, and {remote}/{main} says `{lines}`; deploy from a checkout of {remote}/{main}",
+                l.cfg.lines.branch
+            ));
+        }
+        Ok(())
+    }
+
     /// HEAD's commit and where the remote has it: on main, on a release line, or as the
     /// commit being deployed. Anything else is a branch nobody merged.
     fn merged_checkout(&self, view: &RemoteView, deployed: &str) -> Result<String, String> {
+        self.same_names_as_main(view)?;
         let head = self.git.resolve("HEAD").ok_or("there is no commit yet")?;
         let l = &self.l;
         let merged = view
@@ -475,7 +522,7 @@ impl Ctx {
         e.id = format!("{}/{}", e.id, &receipt[..8.min(receipt.len())]);
         e.receipt = Some(receipt.to_string());
         self.store().append_if(&plan.remote, push_url, &e, &|entries| {
-            let next = ledger::next_build(entries, &c.platform, c.after);
+            let next = ledger::next_build(entries, &c.platform, c.after)?;
             if next == c.build {
                 return Ok(());
             }
@@ -1669,11 +1716,14 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
                     "{p} build numbers come from the ledger, so --build is not taken (raise platforms.{p}.build_after past numbers used elsewhere)"
                 ));
             }
-            Some(ledger::build_to_move(&entries, p, channel, &commit).unwrap_or_else(|| {
-                let next = ledger::next_build(&entries, p, after);
-                claimed = Some((p.to_string(), after, next));
-                next.to_string()
-            }))
+            match (ledger::build_to_move(&entries, p, channel, &commit), ledger::next_build(&entries, p, after)) {
+                (Some(moved), _) => Some(moved),
+                (None, Ok(next)) => {
+                    claimed = Some((p.to_string(), after, next));
+                    Some(next.to_string())
+                }
+                (None, Err(e)) => return refuse(&[e]),
+            }
         }
         None => c.build.clone().or_else(|| ch.platform.as_deref().and_then(|p| platform_build(l, &c.git, p, &commit))),
     };

@@ -177,7 +177,9 @@ also run with a cleared environment, with repository hooks off, and push to the 
 URL resolved when the plan was made; the plan shows every destination. The ledger's remote anchor is the
 ledger branch: protect it against force pushes. Per-machine tool directories go in the
 git-ignored `.edition/local.toml` (`[run] path_prepend`, `path_append`), under the same
-directory rules, and are shown in every plan.
+directory rules, and are shown in every plan. If `concordance` is not on the run path, add
+its directory there. The same file's `remote` and `main` say what a deploy takes as main when
+that is not `origin/main`.
 
 Exit codes: `0` success or a printed dry run, `1` refused or a failed step, `2` usage,
 configuration or receipt error, `3` if `edition run` stopped because the line moved.
@@ -254,7 +256,11 @@ so an edit between dry run and apply invalidates the receipt.
   helpers, which Edition uses as they are.
 - Pull-request heads are mutable: Edition records the head SHA it checked, but the branch
   can move after the pull request is opened.
-- Ledger anchoring depends on a protected remote ledger branch.
+- Ledger anchoring depends on a protected remote ledger branch. Entries are chained, not
+  signed: whoever can push that branch can add one, and `requires`, build numbers and
+  `status` believe it.
+- A pin is read as text. A pin file that is a program can still compute another value in
+  words the pattern does not cover.
 - Locking is POSIX advisory locking, which some network filesystems do not honour.
 - Signed-tag setups may need `GPG_TTY` or `GNUPGHOME` declared in `run.tool_env`.
 - Output printed by configured channel commands is passed through to the terminal as-is;

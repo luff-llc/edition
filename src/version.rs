@@ -259,16 +259,29 @@ impl FilePattern {
         None
     }
 
-    /// Every value in `text`, all of a line's included.
-    pub fn values(&self, text: &str) -> Vec<String> {
+    /// Every value in `text`, all of a line's included. An error names a line where the
+    /// pattern's start is followed by anything but one whole value: what reads the file may
+    /// take that one.
+    pub fn values(&self, text: &str) -> Result<Vec<String>, String> {
+        // A closing quote may follow a value; text that would still belong to it may not.
+        let whole = |rest: &str| {
+            let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+            !rest.starts_with(|c| self.value_char(c) || "\"'$`\\{(".contains(c))
+        };
         let mut out = Vec::new();
-        for mut line in text.lines() {
-            while let Some((a, b)) = self.find_in_line(line) {
-                out.push(line[a..b].to_string());
-                line = &line[b..];
+        for (n, mut line) in text.lines().enumerate() {
+            while let Some(at) = line.find(self.prefix.as_str()) {
+                match self.find_in_line(line) {
+                    Some((a, b)) if self.prefix.is_empty() || a == at + self.prefix.len() && whole(&line[b..]) => {
+                        out.push(line[a..b].to_string());
+                        line = &line[b..];
+                    }
+                    None if self.prefix.is_empty() => break,
+                    _ => return Err(format!("line {} has `{}` without a plain value after it", n + 1, self.prefix)),
+                }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Every match in `text` (after the line equal to `after`, first match only, when given).

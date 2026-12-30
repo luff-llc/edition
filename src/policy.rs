@@ -279,7 +279,14 @@ pub fn pins(l: &Loaded, git: &Git, rev: Option<&str>, online: bool) -> Vec<PinSt
             }
         };
         // Edition cannot tell a comment from what the build reads, so all of them must agree.
-        let mut found = pat.values(&text);
+        let mut found = match pat.values(&text) {
+            Ok(found) => found,
+            Err(e) => {
+                st.problem = Some(format!("{} {e}", p.file));
+                out.push(st);
+                continue;
+            }
+        };
         found.sort();
         found.dedup();
         if found.len() > 1 {

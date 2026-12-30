@@ -341,14 +341,16 @@ pub struct ConcordanceCfg {
     pub roots: BTreeMap<String, String>,
     #[serde(default = "d_release_id")]
     pub release: String,
-    #[serde(default = "d_concordance_bin")]
-    pub bin: String,
 }
 
 /// Per-machine settings in `.edition/local.toml` (git-ignored, never committed).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalCfg {
+    /// The remote and the branch that deploys take as main here, when they are not
+    /// `origin` and `main`. No branch brings this file, so none can name itself main.
+    pub remote: Option<String>,
+    pub main: Option<String>,
     #[serde(default)]
     pub run: LocalRun,
 }
@@ -590,9 +592,6 @@ fn d_block() -> String {
 fn d_release_id() -> String {
     "{version}".into()
 }
-fn d_concordance_bin() -> String {
-    "concordance".into()
-}
 
 /// A loaded and validated configuration with its repository root.
 #[derive(Clone, Debug)]
@@ -616,6 +615,8 @@ pub struct Loaded {
     pub skipped_dirs: Vec<String>,
     /// `PATH` entries added by `.edition/local.toml` on this machine.
     pub local_dirs: Vec<String>,
+    /// The remote and its main branch, as this machine knows them and not as the checkout says.
+    pub known_main: (String, String),
 }
 
 /// The effective user id, without libc: the owner of a file this process just created.
@@ -641,12 +642,54 @@ pub fn outside_checkout(root: &Path, program: &Path) -> Result<(), String> {
     let root = real(root)?;
     let checkout = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root);
     // Both where the name is and where it leads: a link in the checkout can name any program.
-    let named = real(program.parent().unwrap_or(program))?;
-    if named.starts_with(checkout) || real(program)?.starts_with(checkout) {
+    let mut leads = real(program)?;
+    if !leads.is_dir() {
+        leads.pop();
+    }
+    if is_within(program.parent().unwrap_or(program), checkout)? || is_within(&leads, checkout)? {
         return Err(format!(
             "{} is inside this checkout; Edition runs only programs from outside it",
             program.display()
         ));
+    }
+    Ok(())
+}
+
+/// Whether `dir` is `top` or below it, by what the directories are and not how they are
+/// spelled: macOS shows `/Users` a second time under `/System/Volumes/Data`, and a volume
+/// may ignore case. It goes up by `..`, which the system answers, not by cutting the path.
+fn is_within(dir: &Path, top: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).map_err(|e| format!("{}: {e}", p.display()));
+    let top = id(top)?;
+    let mut at = dir.to_path_buf();
+    let mut here = id(&at)?;
+    while here != top {
+        at.push("..");
+        let above = id(&at)?;
+        if above == here {
+            return Ok(false);
+        }
+        here = above;
+    }
+    Ok(true)
+}
+
+/// The configuration names programs to run, and it is looked for in every directory above:
+/// refuses one that another user of this machine wrote, or could write.
+fn own_file(path: &Path, dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = current_uid()?;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let link = std::fs::symlink_metadata(path).map_err(err)?;
+    let file = std::fs::metadata(path).map_err(err)?;
+    let dir = std::fs::metadata(dir).map_err(err)?;
+    if [&link, &file, &dir].iter().any(|m| m.uid() != 0 && m.uid() != uid) {
+        return Err(format!("{} or its directory belongs to another user; Edition does not read it", path.display()));
+    }
+    let open = |m: &std::fs::Metadata| m.permissions().mode() & 0o002 != 0;
+    if open(&file) || (open(&dir) && dir.permissions().mode() & 0o1000 == 0) {
+        return Err(format!("{} or its directory is writable by everyone; Edition does not read it", path.display()));
     }
     Ok(())
 }
@@ -831,6 +874,7 @@ impl Loaded {
             .map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() })
             .unwrap_or_else(|| PathBuf::from("."));
         let root = root.canonicalize().unwrap_or(root);
+        own_file(path, &root)?;
         let todos = text
             .lines()
             .enumerate()
@@ -855,6 +899,7 @@ impl Loaded {
             trusted_dirs: Vec::new(),
             skipped_dirs: Vec::new(),
             local_dirs: Vec::new(),
+            known_main: (d_remote(), d_main()),
         };
         loaded.validate()?;
         let mut trust = loaded.cfg.run.trust_group_writable.clone();
@@ -865,6 +910,7 @@ impl Loaded {
         let before = outside_dirs(&loaded.root, &before.path).unwrap_or_default();
         let local = load_local(&loaded.root, &before)?.unwrap_or_default();
         trust.extend(local.run.trust_group_writable.iter().cloned());
+        loaded.known_main = (local.remote.unwrap_or_else(d_remote), local.main.unwrap_or_else(d_main));
         let rp =
             checked_run_path(loaded.cfg.run.path.as_deref(), &trust).map_err(|e| format!("{}: {e}", path.display()))?;
         // Local entries follow exactly the same rule as configured ones, and are refused,

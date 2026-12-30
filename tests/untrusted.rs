@@ -129,6 +129,15 @@ fn only_what_a_commit_adds_is_reported_and_many_commits_are_read() {
     commit_all(&work, "A line below it");
     let same = edition(&work, &["check-push", "origin"]);
     assert_eq!(same.code, 0, "{}", same.all());
+    // A binary file that changes only its mode brings nothing new.
+    std::fs::write(work.join("logo"), [1u8, 0, 2]).expect("write");
+    commit_all(&work, "Logo");
+    git(&work, &["push", "-q", "origin", "main"]);
+    std::fs::set_permissions(work.join("logo"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    commit_all(&work, "Mode");
+    assert!(git(&work, &["show", "--summary", "HEAD"]).contains("mode change"));
+    let mode = edition(&work, &["check-push", "origin"]);
+    assert_eq!(mode.code, 0, "{}", mode.all());
     // More commits than a pipe holds at once.
     let mut stream = format!("reset refs/heads/main\nfrom {}\n\n", git(&work, &["rev-parse", "HEAD"]));
     for i in 0..3000 {
@@ -149,15 +158,15 @@ fn spy(dir: &Path, name: &str) -> PathBuf {
     dir.join("seen")
 }
 
-fn with_bin(bin: &str) -> String {
-    format!("{BASE_CONFIG}\n[concordance]\ncatalog = \"spec\"\nbin = \"{bin}\"\n")
+fn with_catalog(more: &str) -> String {
+    format!("{BASE_CONFIG}\n[concordance]\ncatalog = \"spec\"\n{more}")
 }
 
 #[test]
 fn concordance_gets_no_undeclared_variable() {
     let bins = tmp("spy");
     let seen = spy(&bins, "concordance");
-    let (_root, work) = project("spy-env", &with_bin(&bins.join("concordance").display().to_string()), "0.6.0-dev");
+    let (_root, work) = project("spy-env", &with_catalog(&run_path(&bins)), "0.6.0-dev");
     let out = edition_env(&work, &["verify"], &[("DEPLOY_TOKEN", "hunter2")]);
     assert!(out.stdout.contains("Concordance tracker read"), "{}", out.all());
     let env = std::fs::read_to_string(seen).expect("it ran");
@@ -165,27 +174,59 @@ fn concordance_gets_no_undeclared_variable() {
 }
 
 #[test]
-fn a_command_that_only_reads_runs_nothing_the_branch_brings() {
-    // By a relative path, by an absolute one, through a link, and through an interpreter that
-    // would run a file of the checkout named as Concordance's command.
-    for (n, bin) in
-        ["tools/concordance", "ABSOLUTE", "tools/link/concordance", "shell/concordance", "/bin/sh"].iter().enumerate()
-    {
-        let (_root, work) = project(&format!("branch-bin-{n}"), BASE_CONFIG, "0.6.0-dev");
-        let seen = spy(&work.join("tools"), "concordance");
-        std::os::unix::fs::symlink(".", work.join("tools/link")).expect("link");
-        std::fs::create_dir(work.join("shell")).expect("mkdir");
-        std::os::unix::fs::symlink("/bin/sh", work.join("shell/concordance")).expect("link");
-        executable(&work, "track", "echo ran > tools/seen\n");
-        let bin = bin.replace("ABSOLUTE", &work.join("tools/concordance").display().to_string());
-        write(&work, "edition.toml", &with_bin(&bin));
-        let out = edition(&work, &["verify"]);
-        assert!(!seen.exists(), "{bin} ran");
-        assert!(out.stdout.contains("[concordance] bin"), "{}", out.all());
+fn only_this_machine_says_where_concordance_is() {
+    let bins = tmp("local-bin");
+    let seen = spy(&bins, "concordance");
+    // The configuration a branch brings cannot name it, wherever it lies.
+    let (_root, work) = project("branch-bin", BASE_CONFIG, "0.6.0-dev");
+    let named = format!("bin = \"{}\"\n", bins.join("concordance").display());
+    write(&work, "edition.toml", &with_catalog(&named));
+    let out = edition(&work, &["verify"]);
+    assert!(out.code == 2 && out.stderr.contains("unknown field `bin`"), "{}", out.all());
+    // The machine's own file can add its directory.
+    write(&work, "edition.toml", &with_catalog(""));
+    write(&work, ".edition/.gitignore", "*\n");
+    write(&work, ".edition/local.toml", &format!("[run]\npath_append = [\"{}\"]\n", bins.display()));
+    let out = edition(&work, &["verify"]);
+    assert!(out.stdout.contains("Concordance tracker read") && seen.exists(), "{}", out.all());
+}
+
+#[test]
+fn a_configuration_others_can_write_is_not_read() {
+    let root = tmp("open-config");
+    write(&root, "edition.toml", BASE_CONFIG);
+    write(&root, "below/x", "");
+    let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+    let refused = |what: &str| {
+        let out = edition(&root.join("below"), &["status"]);
+        assert!(out.code == 2 && out.stderr.contains(what), "{}", out.all());
+    };
+    mode(&root.join("edition.toml"), 0o666);
+    refused("is writable by everyone");
+    mode(&root.join("edition.toml"), 0o644);
+    mode(&root, 0o777);
+    refused("is writable by everyone");
+    mode(&root, 0o755);
+    // Only root can give a file away.
+    if edition::config::current_uid() == Ok(0) {
+        for (file, dir) in [(12345, 0), (0, 12345)] {
+            std::os::unix::fs::chown(root.join("edition.toml"), Some(file), None).expect("chown");
+            std::os::unix::fs::chown(&root, Some(dir), None).expect("chown");
+            refused("belongs to another user");
+        }
     }
+}
+
+#[test]
+fn a_command_that_only_reads_runs_nothing_the_branch_brings() {
     // `git` itself, from a directory of the branch, or from the current one when no directory
     // of the run path exists.
-    for (n, path) in ["WORK/tools:/usr/bin:/bin", "/no/such/directory"].iter().enumerate() {
+    let mut paths = vec!["WORK/tools:/usr/bin:/bin", "/no/such/directory"];
+    if cfg!(target_os = "macos") {
+        // The same directory under the name macOS gives it a second time.
+        paths.push("/System/Volumes/DataWORK/tools:/usr/bin:/bin");
+    }
+    for (n, path) in paths.iter().enumerate() {
         let (_root, work) = project(&format!("branch-git-{n}"), BASE_CONFIG, "0.6.0-dev");
         let trap = "#!/bin/sh\necho ran >> \"$(dirname \"$0\")/ran\"\n";
         executable(&work, "tools/git", trap);
@@ -266,6 +307,45 @@ fn a_deploy_runs_only_from_a_merged_checkout_and_says_which() {
     assert!(ledger_text(&work).contains(&format!("run from checkout {main} on main")));
 }
 
+#[test]
+fn a_checkout_does_not_say_what_main_or_a_release_line_is() {
+    let lines = "[lines]\nbranch = \"wip/{line}\"\n";
+    for (n, (name, head, more)) in
+        [("wip/9.9", "", lines), ("wip", "main = \"wip\"\n", ""), ("main", "remote = \"fork\"\n", "")]
+            .iter()
+            .enumerate()
+    {
+        let (root, work) = project(&format!("own-names-{n}"), BASE_CONFIG, "0.6.0-dev");
+        let main = git(&work, &["rev-parse", "HEAD"]);
+        let fork = root.join("fork.git");
+        git(&root, &["clone", "-q", "--bare", "origin.git", "fork.git"]);
+        git(&work, &["remote", "add", "fork", fork.to_str().expect("utf8")]);
+        git(&work, &["checkout", "-q", "-b", "theirs"]);
+        write(&work, "scripts/record.sh", "#!/bin/sh\necho ran > ran.txt\n");
+        write(&work, "edition.toml", &format!("{head}{BASE_CONFIG}\n{more}"));
+        commit_all(&work, "Theirs");
+        let remote = if head.contains("fork") { "fork" } else { "origin" };
+        git(&work, &["push", "-q", remote, &format!("theirs:{name}")]);
+        git(&work, &["fetch", "-q", "--all"]);
+        let what = if head.contains("wip") { "wip" } else { "main" };
+        let out = edition(&work, &["deploy", "staging-home", what]);
+        assert_eq!(out.code, 1, "{name}: {}", out.all());
+        let said =
+            if head.is_empty() { "says release lines are `wip/{line}`" } else { "this machine takes origin/main" };
+        assert!(out.stderr.contains(said), "{name}: {}", out.stderr);
+        // This machine may know main by another name.
+        if head.contains("wip") {
+            write(&work, ".edition/.gitignore", "*\n");
+            write(&work, ".edition/local.toml", "main = \"wip\"\n");
+            std::fs::set_permissions(work.join(".edition"), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            let known = edition(&work, &["deploy", "staging-home", "wip"]);
+            assert_eq!(known.code, 0, "{}", known.all());
+            git(&work, &["checkout", "-q", &main, "-B", "back"]);
+            assert_eq!(edition(&work, &["deploy", "staging-home", "main"]).code, 1, "main is not main here");
+        }
+    }
+}
+
 /// A library with releases 1.0.0 and 1.1.0, and an app that pins it with `pattern`.
 fn pinned(name: &str, pattern: &str, file: impl Fn(&str, &str) -> String) -> Out {
     let (root, lib) = project(name, BASE_CONFIG, "1.0.0");
@@ -308,6 +388,23 @@ fn a_pin_is_every_match_and_names_one_commit() {
     assert!(above.stdout.contains("ERROR pin lib: pin names more than one"), "{}", above.all());
     let beside = pinned("pin-beside", "lib={commit}", |old, new| format!("/* lib={old} */ lib={new}\n"));
     assert!(beside.stdout.contains("ERROR pin lib: pin names more than one"), "{}", beside.all());
+    // A build may read what the pattern does not: each is refused, comment or not.
+    for (n, tail) in ["lib=\"NEW\"", "lib='NEW'", "lib=$(cat other)", "lib=$OTHER", "lib="].iter().enumerate() {
+        let hidden = pinned(&format!("pin-hidden-{n}"), "lib={commit}", |old, new| {
+            format!("# lib={old}\n{}\n", tail.replace("NEW", new))
+        });
+        assert!(hidden.stdout.contains("ERROR pin lib: pin line 2 has `lib=` without"), "{tail}: {}", hidden.all());
+    }
+    for (n, tail) in ["$X", "\"x\"", "`x`", "\\"].iter().enumerate() {
+        let joined = pinned(&format!("pin-joined-{n}"), "lib={commit}", |old, _| format!("lib={old}{tail}\n"));
+        assert!(joined.stdout.contains("ERROR pin lib: pin line 1 has"), "{tail}: {}", joined.all());
+    }
+    let quoted =
+        pinned("pin-quoted", "?rev={commit}", |old, _| format!("{{ \"lib\": \"git+x?rev={old}\", \"a\": 1 }}\n"));
+    assert!(quoted.stdout.contains("pin lib is release tag v1.0.0"), "{}", quoted.all());
+    let bare = pinned("pin-bare", "{commit}", |old, _| format!("{old}\n"));
+    assert!(bare.stdout.contains("pin lib is release tag v1.0.0"), "{}", bare.all());
+
     for (n, pattern, value) in
         [(0, "lib={commit}", "stable"), (1, "lib={commit}", "abcdef1"), (2, "lib={tag}", "stable")]
     {
@@ -402,4 +499,35 @@ fn a_git_setting_others_can_replace_is_refused_before_the_remote_is_read() {
     // The sticky bit, as on /tmp, keeps others from renaming what is not theirs.
     std::fs::set_permissions(root.join("open"), std::fs::Permissions::from_mode(0o1777)).expect("chmod");
     assert_eq!(edition(&work, &["status", "--online"]).code, 0);
+}
+
+#[test]
+fn a_checked_out_submodule_a_large_file_and_a_terminal_code_are_handled() {
+    let (root, work) = public_project("odd-content");
+    git(&work, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "../origin.git", "sub"]);
+    commit_all(&work, "Submodule");
+    let v = edition(&work, &["verify"]);
+    assert!(!v.stdout.contains("content scan failed"), "{}", v.stdout);
+    write(&work, "notes.md", &format!("{} \u{1b}[2J\n", denied()));
+    write(&work, "big.txt", &"a line\n".repeat(edition::content::MAX_SCAN_BYTES / 7 + 1));
+    commit_all(&work, "More");
+    let out = edition(&work, &["check-push", "origin"]);
+    assert!(out.stderr.contains("big.txt [unscanned] larger than the scan limit"), "{}", out.stderr);
+    assert!(out.stderr.contains("\\u{1b}[2J") && !out.stderr.contains('\u{1b}'), "{}", out.stderr);
+    drop(root);
+}
+
+#[test]
+fn an_older_git_is_refused_and_a_used_up_build_number_too() {
+    let bins = tmp("old-git");
+    let real = "#!/bin/sh\ncase \"$*\" in *version) echo git version 2.37.9;; *) exec /usr/bin/git \"$@\";; esac\n";
+    executable(&bins, "git", real);
+    let (_root, work) = project("old-git-work", &format!("{BASE_CONFIG}{}", run_path(&bins)), "0.6.0-dev");
+    let out = edition(&work, &["status"]);
+    assert!(out.code == 2 && out.stderr.contains("needs git 2.38"), "{}", out.all());
+
+    let mut e = edition::ledger::Entry { platform: Some("ios".into()), build: Some("7".into()), ..Default::default() };
+    assert_eq!(edition::ledger::next_build(&[e.clone()], "ios", 0), Ok(8));
+    e.build = Some(u64::MAX.to_string());
+    assert!(edition::ledger::next_build(&[e], "ios", 0).is_err());
 }
