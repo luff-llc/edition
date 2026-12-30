@@ -258,13 +258,20 @@ so an edit between dry run and apply invalidates the receipt.
   can move after the pull request is opened.
 - Ledger anchoring depends on a protected remote ledger branch. Entries are chained, not
   signed: whoever can push that branch can add one, and `requires`, build numbers and
-  `status` believe it.
-- A pin is read as text. A pin file that is a program can still compute another value in
-  words the pattern does not cover.
+  `status` believe it. A very high build number there raises every later one of that
+  platform, and the highest there is stops them, until the branch is rewritten.
+- A pin is read as text. Edition refuses a file that sets the same name in another
+  spelling, but a pin file that is a program can still compute another value in words the
+  pattern does not cover.
+- The content check does not see a home path after a single `:` (`/bin:/home/...`), file and
+  author names, or the content behind a Git LFS pointer.
 - Locking is POSIX advisory locking, which some network filesystems do not honour.
 - Signed-tag setups may need `GPG_TTY` or `GNUPGHOME` declared in `run.tool_env`.
 - Output printed by configured channel commands is passed through to the terminal as-is;
-  Edition does not redact it.
+  Edition does not redact it. What Edition prints itself, including the output of its own git
+  and gh calls and of Concordance, has control characters such as colour codes written out.
+- Edition does not read an `edition.toml` that another user owns, and has no setting to allow
+  it: as root in a container, give the checkout to root or run as its owner.
 - Trusting a group-writable directory (`[run] trust_group_writable`) lets any member of
   that group replace the tools Edition runs.
 - The same goes for a group-writable directory that holds a git configuration file.

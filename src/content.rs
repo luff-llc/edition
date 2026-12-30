@@ -71,20 +71,32 @@ impl Pattern {
         true
     }
 
+    fn names_a_path(before: &str) -> bool {
+        let ends = |s: &str| {
+            before.len() >= s.len() && before.as_bytes()[before.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
+        };
+        let mut back = before.chars().rev();
+        let option = back.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && back.next() == Some('-')
+            && !back.next().is_some_and(Self::word);
+        option || ends("file:") || ends("file://")
+    }
+
     /// False when a text lacks one of the pattern's literal parts, so no line can match.
     fn may_match(&self, text: &str) -> bool {
         self.parts.iter().flatten().all(|lit| text.contains(lit.as_str()))
     }
 
     /// A pattern that starts with `/` is a path: it must start a token (not continue a
-    /// URL or a relative path such as `data/home/...`).
+    /// URL or a relative path such as `data/home/...`). `file:` URLs and a path joined to a
+    /// one-letter option (`-I/...`) name one too.
     pub fn is_match(&self, line: &str) -> bool {
         let path_like = matches!(self.parts.first(), Some(Some(l)) if l.starts_with('/'));
         let mut prev: Option<char> = None;
         for (i, c) in line.char_indices() {
             let boundary = !path_like
                 || prev.is_none_or(|p| !(Self::word(p) || matches!(p, '/' | ':' | '}' | '$' | '~')))
-                || line[..i].ends_with("file://");
+                || Self::names_a_path(&line[..i]);
             if boundary && self.match_at(&line[i..]) {
                 return true;
             }
@@ -553,6 +565,10 @@ mod tests {
         assert!(!Pattern::parse("/home/<name>/").is_match("http://h/v1/libraries/home/records/batch"));
         assert!(Pattern::parse("/home/<name>/").is_match(&format!("cd /{}/ci/build", "home")));
         assert!(Pattern::parse("/home/<name>/").is_match(&format!("file:///{}/ci/build", "home")));
+        for before in ["FILE://", "file:", "cc -I", "-L"] {
+            assert!(Pattern::parse("/home/<name>/").is_match(&format!("{before}/{}/ci/build", "home")), "{before}");
+        }
+        assert!(!Pattern::parse("/home/<name>/").is_match("a-b/home/records/x"));
         let lit = Pattern::parse("a <b c");
         assert!(lit.is_match("x a <b c y"));
     }

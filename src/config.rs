@@ -378,6 +378,22 @@ pub const LOCAL_FILE: &str = ".edition/local.toml";
 pub fn load_local(root: &Path, path_of_git: &str) -> Result<Option<LocalCfg>, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let path = root.join(LOCAL_FILE);
+    // Asked of the whole directory, which also holds receipts and pending outcomes.
+    let git = crate::git::Git::with_env(root, path_of_git, &[]);
+    let kept = std::fs::symlink_metadata(root.join(".edition")).is_ok();
+    if kept {
+        crate::steps::resolve_program("git", root, path_of_git)?;
+    }
+    let in_repo = kept && git.is_repo();
+    if in_repo {
+        // In any case: on a volume that ignores case, `.Edition` is the same directory.
+        let tracked = git.run(&["ls-files", "-z", "--", ":(icase).edition"])?;
+        if let Some(name) = tracked.split('\0').find(|n| !n.is_empty() && *n != ".edition/.gitignore") {
+            return Err(format!(
+                "{name} is tracked by git; `.edition/` is per-machine and must never be committed (git rm --cached it)"
+            ));
+        }
+    }
     let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(None) };
     let uid = current_uid()?;
     for (p, m) in [
@@ -395,19 +411,10 @@ pub fn load_local(root: &Path, path_of_git: &str) -> Result<Option<LocalCfg>, St
         }
     }
     // It holds this machine's settings only: refuse it if git would commit it.
-    crate::steps::resolve_program("git", root, path_of_git)?;
-    let git = crate::git::Git::with_env(root, path_of_git, &[]);
-    if git.is_repo() {
-        if git.is_tracked(LOCAL_FILE) {
-            return Err(format!(
-                "{LOCAL_FILE} is tracked by git; it is per-machine and must never be committed (git rm --cached it)"
-            ));
-        }
-        if !git.ok(&["check-ignore", "-q", "--", LOCAL_FILE]) {
-            return Err(format!(
-                "{LOCAL_FILE} is not ignored by git; add `.edition/` to .gitignore (or let Edition create .edition/.gitignore)"
-            ));
-        }
+    if in_repo && !git.ok(&["check-ignore", "-q", "--", LOCAL_FILE]) {
+        return Err(format!(
+            "{LOCAL_FILE} is not ignored by git; add `.edition/` to .gitignore (or let Edition create .edition/.gitignore)"
+        ));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cfg: LocalCfg = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;

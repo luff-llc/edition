@@ -531,10 +531,6 @@ impl Git {
     pub fn has_ref(&self, full: &str) -> bool {
         self.ok(&["show-ref", "--verify", "--quiet", full])
     }
-
-    pub fn is_tracked(&self, path: &str) -> bool {
-        self.ok(&["ls-files", "--error-unmatch", "--", path])
-    }
 }
 
 #[cfg(test)]

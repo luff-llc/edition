@@ -266,22 +266,75 @@ impl FilePattern {
         // A closing quote may follow a value; text that would still belong to it may not.
         let whole = |rest: &str| {
             let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
-            !rest.starts_with(|c| self.value_char(c) || "\"'$`\\{(".contains(c))
+            !rest.starts_with(|c| self.value_char(c) || "\"'$`\\{(~^".contains(c))
         };
         let mut out = Vec::new();
-        for (n, mut line) in text.lines().enumerate() {
+        for (n, full) in text.lines().enumerate() {
+            let mut line = full;
+            let mut read = Vec::new();
             while let Some(at) = line.find(self.prefix.as_str()) {
                 match self.find_in_line(line) {
                     Some((a, b)) if self.prefix.is_empty() || a == at + self.prefix.len() && whole(&line[b..]) => {
                         out.push(line[a..b].to_string());
+                        let start = full.len() - line.len();
+                        read.push(start + at..start + a);
                         line = &line[b..];
                     }
                     None if self.prefix.is_empty() => break,
                     _ => return Err(format!("line {} has `{}` without a plain value after it", n + 1, self.prefix)),
                 }
             }
+            if self.other_spellings(full).iter().any(|at| !read.iter().any(|r| r.contains(at))) {
+                return Err(format!(
+                    "line {} sets the same name in another spelling than `{}`; a build may read that one (use a longer pattern if it is another setting)",
+                    n + 1,
+                    self.prefix
+                ));
+            }
         }
         Ok(out)
+    }
+
+    /// Where `line` gives a value to what the pattern's start names, however it is spelled: the
+    /// same words in any case with any blanks, quotes and signs between them, then `=`, `:`, or
+    /// one of the forms with a sign before `=`. The pattern's own spelling is among them. Each
+    /// is the place of the last word. A name after `$` is read there, not set.
+    fn other_spellings(&self, line: &str) -> Vec<usize> {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+        let words = |s: &str| {
+            let mut out: Vec<(usize, String)> = Vec::new();
+            let mut inside = false;
+            for (i, c) in s.char_indices() {
+                match (is_word(c), inside) {
+                    (true, true) => out.last_mut().expect("a word was begun").1.extend(c.to_lowercase()),
+                    (true, false) if c != '-' => out.push((i, c.to_lowercase().collect())),
+                    _ => {}
+                }
+                inside = is_word(c) && (inside || c != '-');
+            }
+            out
+        };
+        let sets = |after: &str| {
+            let after = after.trim_start_matches(|c: char| c.is_whitespace() || "\"'])".contains(c));
+            after.starts_with(['=', ':'])
+                || after.strip_prefix(['?', '+', '!', '.']).is_some_and(|r| r.starts_with('='))
+        };
+        let name = words(&self.prefix);
+        let found = words(line);
+        if name.is_empty() {
+            return Vec::new();
+        }
+        found
+            .windows(name.len())
+            .filter(|w| w.iter().zip(&name).all(|(a, b)| a.1 == b.1))
+            .filter(|w| !line[..w[0].0].trim_end_matches('{').ends_with('$'))
+            .map(|w| &w[w.len() - 1])
+            .filter(|(at, _)| {
+                let after = line[*at..].trim_start_matches(is_word);
+                sets(after)
+            })
+            .map(|(at, _)| *at)
+            .collect()
     }
 
     /// Every match in `text` (after the line equal to `after`, first match only, when given).

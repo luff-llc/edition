@@ -184,7 +184,7 @@ impl Ctx {
         let name = l.path.file_name().unwrap_or_default().to_string_lossy();
         let text = there
             .show(tip, &format!("./{name}"))
-            .ok_or(format!("cannot read {name} on {remote}/{main} at {} (fetch first)", short(tip)))?;
+            .ok_or(format!("{remote}/{main} at {} has no {name} that can be read here (merge it there first, or fetch if this clone is behind)", short(tip)))?;
         let names: Names = toml::from_str(&text).map_err(|e| format!("{name} on {remote}/{main}: {e}"))?;
         let lines = names.lines.branch.unwrap_or_else(|| crate::config::Lines::default().branch);
         if lines != l.cfg.lines.branch {
@@ -197,7 +197,8 @@ impl Ctx {
     }
 
     /// HEAD's commit and where the remote has it: on main, on a release line, or as the
-    /// commit being deployed. Anything else is a branch nobody merged.
+    /// commit being deployed. Anything else is a branch nobody merged, whose rules (what may
+    /// be tagged, which check a release needs) and scripts nothing outward may follow.
     fn merged_checkout(&self, view: &RemoteView, deployed: &str) -> Result<String, String> {
         self.same_names_as_main(view)?;
         let head = self.git.resolve("HEAD").ok_or("there is no commit yet")?;
@@ -215,7 +216,7 @@ impl Ctx {
             Some((name, _)) => Ok(format!("{head} on {name}")),
             None if head == deployed => Ok(format!("{head}, the deployed commit")),
             None => Err(format!(
-                "this checkout ({}) is on neither {}/{} nor a release line, and its scripts and rules would run the deploy; check out one of them (fetch first if it moved)",
+                "this checkout ({}) is on neither {}/{} nor a release line, and its scripts and rules would be the ones used; check out one of them (fetch first if it moved)",
                 short(&head),
                 l.cfg.remote,
                 l.cfg.main
@@ -1091,6 +1092,7 @@ pub fn cut(c: &Ctx, line: &str) -> Res {
     if c.git.local_branch_exists(&branch) {
         problems.push(format!("a local branch {branch} already exists"));
     }
+    problems.extend(c.merged_checkout(&view, "").err());
     let Some(main_tip) = view.branch(&l.cfg.main).map(str::to_string) else {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
     };
@@ -1322,6 +1324,7 @@ fn tag_plan(c: &Ctx, version: &str, pre: bool) -> Res {
     let mut problems = c.input_problems();
     problems.extend(c.clean_problems());
     let view = c.live_view()?;
+    problems.extend(c.merged_checkout(&view, "").err());
     let Some(t) = tag_parts(c, &view, version, pre, &mut problems) else { return refuse(&problems) };
     let title = format!("{} {} at {}", if pre { "Pre-release" } else { "Release" }, t.name, short(&t.commit));
     let mut plan = Plan::new(&title, &c.l.cfg.remote);
@@ -1398,6 +1401,7 @@ pub fn hotfix_finish(c: &Ctx, version: &str) -> Res {
     let mut problems = c.input_problems();
     problems.extend(c.clean_problems());
     let view = c.live_view()?;
+    problems.extend(c.merged_checkout(&view, "").err());
     let Some(t) = tag_parts(c, &view, version, false, &mut problems) else { return refuse(&problems) };
     let Some(main_tip) = view.branch(&l.cfg.main).map(str::to_string) else {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
@@ -1492,6 +1496,10 @@ pub fn forward(c: &Ctx) -> Res {
     let Some(main_tip) = view.branch(&l.cfg.main).map(str::to_string) else {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
     };
+    if let Err(e) = c.merged_checkout(&view, "") {
+        problems.push(e);
+        return refuse(&problems);
+    }
     let mut plan = Plan::new("Forward merges", &l.cfg.remote);
     if let Err(e) = c.bind(&mut plan, &view) {
         return refuse(&[e]);

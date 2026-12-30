@@ -183,6 +183,13 @@ fn only_this_machine_says_where_concordance_is() {
     write(&work, "edition.toml", &with_catalog(&named));
     let out = edition(&work, &["verify"]);
     assert!(out.code == 2 && out.stderr.contains("unknown field `bin`"), "{}", out.all());
+    // A program outside that leads back into the checkout is the branch's too.
+    let links = tmp("local-link");
+    executable(&work, "tools/concordance", "#!/bin/sh\necho ran > ran\n");
+    std::os::unix::fs::symlink(work.join("tools/concordance"), links.join("concordance")).expect("link");
+    write(&work, "edition.toml", &with_catalog(&run_path(&links)));
+    let out = edition(&work, &["verify"]);
+    assert!(out.stdout.contains("is inside this checkout") && !work.join("ran").exists(), "{}", out.all());
     // The machine's own file can add its directory.
     write(&work, "edition.toml", &with_catalog(""));
     write(&work, ".edition/.gitignore", "*\n");
@@ -214,6 +221,12 @@ fn a_configuration_others_can_write_is_not_read() {
             std::os::unix::fs::chown(&root, Some(dir), None).expect("chown");
             refused("belongs to another user");
         }
+        // Another user's link to a file that is fine.
+        std::os::unix::fs::chown(&root, Some(0), None).expect("chown");
+        std::fs::rename(root.join("edition.toml"), root.join("real.toml")).expect("mv");
+        std::os::unix::fs::symlink("real.toml", root.join("edition.toml")).expect("link");
+        std::os::unix::fs::lchown(root.join("edition.toml"), Some(12345), None).expect("chown");
+        refused("belongs to another user");
     }
 }
 
@@ -236,6 +249,57 @@ fn a_command_that_only_reads_runs_nothing_the_branch_brings() {
         let out = edition(&work, &["status"]);
         assert!(!work.join("tools/ran").exists() && !work.join("ran").exists(), "the branch's git ran");
         assert!(out.code == 2 && out.stderr.contains("[run] path"), "{}", out.all());
+    }
+}
+
+/// Linux has no second name for a directory of its own, so this makes one with a mount only it
+/// can see. Where that is not allowed there is nothing to test.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_checkout_under_a_second_name_is_still_the_checkout() {
+    let alone = |script: &str| {
+        Command::new("unshare").args(["--user", "--map-root-user", "--mount", "sh", "-ec", script]).output()
+    };
+    if !alone("mount -t tmpfs none /mnt").is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: this machine does not allow a private mount");
+        return;
+    }
+    let (root, work) = project("second-name", BASE_CONFIG, "0.6.0-dev");
+    executable(&work, "tools/git", "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran\"\n");
+    std::fs::create_dir(root.join("again")).expect("mkdir");
+    let again = root.join("again");
+    write(
+        &work,
+        "edition.toml",
+        &format!("{BASE_CONFIG}\n[run]\npath = \"{}/tools:/usr/bin:/bin\"\n", again.display()),
+    );
+    let script = format!(
+        "mount --bind '{}' '{}'; test -x '{}/tools/git'; cd '{}'; '{}' status",
+        work.display(),
+        again.display(),
+        again.display(),
+        work.display(),
+        env!("CARGO_BIN_EXE_edition")
+    );
+    let out = alone(&script).expect("unshare");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!work.join("tools/ran").exists(), "the branch's git ran");
+    assert!(out.status.code() == Some(2) && said.contains("is inside this checkout"), "{said}");
+}
+
+#[test]
+fn a_branch_does_not_bring_this_machines_own_files() {
+    // In any case: on a volume that ignores case these are one directory.
+    for (n, name) in [".edition/local.toml", ".Edition/local.toml", ".EDITION/receipts"].iter().enumerate() {
+        let (_root, work) = project(&format!("brings-local-{n}"), BASE_CONFIG, "0.6.0-dev");
+        write(&work, ".edition/.gitignore", "*\n");
+        std::fs::set_permissions(work.join(".edition"), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        git(&work, &["add", "-f", ".edition/.gitignore"]);
+        assert_eq!(edition(&work, &["status"]).code, 0, "the ignore file may be committed");
+        let blob = feed(&work, &["hash-object", "-w", "--stdin"], b"main = \"wip\"\n");
+        git(&work, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{name}")]);
+        let out = edition(&work, &["status"]);
+        assert!(out.code == 2 && out.stderr.contains(&format!("{name} is tracked by git")), "{}", out.all());
     }
 }
 
@@ -330,6 +394,15 @@ fn a_checkout_does_not_say_what_main_or_a_release_line_is() {
         let what = if head.contains("wip") { "wip" } else { "main" };
         let out = edition(&work, &["deploy", "staging-home", what]);
         assert_eq!(out.code, 1, "{name}: {}", out.all());
+        // Nor does it say what may be tagged, cut or sent to main.
+        for args in
+            [&["cut", "0.6"][..], &["tag", "9.9.0"], &["rc", "9.9.0"], &["hotfix", "finish", "9.9.1"], &["forward"]]
+        {
+            let out = edition(&work, args);
+            assert_eq!(out.code, 1, "{name} {args:?}: {}", out.all());
+            let why = ["this machine takes", "says release lines are"];
+            assert!(why.iter().any(|w| out.stderr.contains(w)), "{name} {args:?}: {}", out.stderr);
+        }
         let said =
             if head.is_empty() { "says release lines are `wip/{line}`" } else { "this machine takes origin/main" };
         assert!(out.stderr.contains(said), "{name}: {}", out.stderr);
@@ -395,7 +468,33 @@ fn a_pin_is_every_match_and_names_one_commit() {
         });
         assert!(hidden.stdout.contains("ERROR pin lib: pin line 2 has `lib=` without"), "{tail}: {}", hidden.all());
     }
-    for (n, tail) in ["$X", "\"x\"", "`x`", "\\"].iter().enumerate() {
+    // The same name set in another spelling.
+    for (n, (pattern, line)) in [
+        ("lib={commit}", "lib = NEW"),
+        ("lib={commit}", "lib:=NEW"),
+        ("lib={commit}", "lib ?= NEW"),
+        ("lib={commit}", "LIB: NEW"),
+        ("lib={commit}", "\"lib\" : \"NEW\""),
+        ("lib={commit}", "[lib]=NEW"),
+        ("rev = \\\"{commit}\\\"", "rev='NEW'"),
+        ("x/lib\\\", rev = \\\"{commit}\\\"", "x/Lib', rev='NEW'"),
+        ("lib={commit}", "lib=$X lib=OLD"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let first = pattern.replace("\\\"", "\"");
+        let out = pinned(&format!("pin-spelled-{n}"), pattern, |old, new| {
+            format!("# {}\n{}\n", first.replace("{commit}", old), line.replace("NEW", new).replace("OLD", old))
+        });
+        assert!(out.stdout.contains("ERROR pin lib: pin line 2 "), "{line}: {}", out.all());
+    }
+    // Reading the name, or another name, is no second spelling.
+    let used = pinned("pin-used", "lib={commit}", |old, new| {
+        format!("lib={old}\ntest \"$lib\" = x\nother-lib = {new}\nlib_date: 1\nget ${{lib}}: now\n")
+    });
+    assert!(used.stdout.contains("pin lib is release tag v1.0.0"), "{}", used.all());
+    for (n, tail) in ["$X", "~1", "\"x\"", "`x`", "\\"].iter().enumerate() {
         let joined = pinned(&format!("pin-joined-{n}"), "lib={commit}", |old, _| format!("lib={old}{tail}\n"));
         assert!(joined.stdout.contains("ERROR pin lib: pin line 1 has"), "{tail}: {}", joined.all());
     }
@@ -515,6 +614,30 @@ fn a_checked_out_submodule_a_large_file_and_a_terminal_code_are_handled() {
     assert!(out.stderr.contains("big.txt [unscanned] larger than the scan limit"), "{}", out.stderr);
     assert!(out.stderr.contains("\\u{1b}[2J") && !out.stderr.contains('\u{1b}'), "{}", out.stderr);
     drop(root);
+}
+
+#[test]
+fn commits_that_cannot_be_scanned_fail_verify_even_when_findings_are_only_reported() {
+    let cfg = format!("{BASE_CONFIG}\n[remotes.origin]\npublic = true\n\n[content]\naction = \"report\"\n");
+    let (_root, work) = project("unscannable", &cfg, "0.7.0-dev");
+    write(&work, "gone.md", "gone");
+    commit_all(&work, "Add");
+    let blob = git(&work, &["rev-parse", "HEAD:gone.md"]);
+    git(&work, &["rm", "-q", "gone.md"]);
+    commit_all(&work, "Remove");
+    std::fs::remove_file(work.join(".git/objects").join(&blob[..2]).join(&blob[2..])).expect("rm");
+    let out = edition(&work, &["verify"]);
+    assert!(out.code == 1 && out.stdout.contains("ERROR content scan failed"), "{}", out.all());
+}
+
+#[test]
+fn a_channel_commands_own_output_is_passed_through() {
+    let (_root, work) = project("colour", BASE_CONFIG, "0.6.0-dev");
+    write(&work, "scripts/record.sh", "#!/bin/sh\nprintf '\\033[32mgreen\\n'\n");
+    commit_all(&work, "Colour");
+    git(&work, &["push", "-q", "origin", "main"]);
+    let out = apply(&work, &["deploy", "staging-home", "main"]);
+    assert!(out.code == 0 && out.stdout.contains("\u{1b}[32mgreen"), "{}", out.all());
 }
 
 #[test]

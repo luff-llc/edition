@@ -163,7 +163,9 @@ a target, the platform it ships, the checks it needs, and the command that perfo
   is on the remote's `main` or on a release line, and the ledger entry's evidence names it.
   The checkout does not say what those are: main is `origin/main`, or what
   `.edition/local.toml` names, and the release line template must be the one in
-  `edition.toml` at main's tip.
+  `edition.toml` at main's tip. An old release line with another template is deployed from a
+  checkout of main. `cut`, `rc`, `tag`, `hotfix finish` and `forward` take the same rule,
+  since what may be tagged and which check it needs come from the checkout too.
 - **Production takes releases.** A prod channel takes a tag named explicitly
   (`refs/tags/v1.4.0`, or `v1.4.0` when no branch has that name); a branch or a bare
   commit is refused even when a release tag points at it. The tag must be on the remote,
@@ -308,8 +310,9 @@ takes as main for deploys, when they are not `origin` and `main`.
 The entries follow exactly the same directory rule as `[run] path`, with this file's
 `trust_group_writable` added to the committed one; a failing entry refuses the
 configuration. The file and `.edition/` must be owned by the user, not be links, and not
-be writable by group or others, and Edition refuses the file if git tracks it or does not
-ignore it (Edition writes `.edition/.gitignore` when it creates the directory). Plans print `local path entries: ...`, and the entries
+be writable by group or others, and Edition refuses the file if git does not ignore it. It
+refuses to run while git tracks anything in `.edition/` other than its `.gitignore`, whatever
+the upper or lower case of the name (Edition writes `.edition/.gitignore` when it creates the directory). Plans print `local path entries: ...`, and the entries
 are part of the plan hash, so a receipt still binds what will run.
 
 A file, rather than environment variables such as `EDITION_PATH_PREPEND`, because it is
@@ -726,7 +729,7 @@ offset. Edition never reads it back.
 | `[checks.C] kind`, `run`, `env`, `history`, `note` | `command` or `parity`; whether the check sees git history |
 | `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version |
 | `[repos.R] path`, `remote`, `final_tag` | another repository that pins point into |
-| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency; wherever the file has the text before the placeholder, comments included, the same plain value must follow |
+| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency; wherever the file has the text before the placeholder, comments included, the same plain value must follow, and no line may set the same name in another spelling |
 | `[remotes.R] public` | marks a remote for the content check |
 | `[content] deny`, `allow_paths`, `action` | the content check's patterns (`<word>` matches one word), exempt path globs, `block` (default) or `report` |
 | `[concordance] catalog`, `release` | the Concordance catalog; the release id template (`{version}`). The program is the `concordance` on the run path |
