@@ -298,7 +298,8 @@ impl FilePattern {
     /// Where `line` gives a value to what the pattern's start names, however it is spelled: the
     /// same words in any case with any blanks, quotes and signs between them, then `=`, `:`, or
     /// one of the forms with a sign before `=`. The pattern's own spelling is among them. Each
-    /// is the place of the last word. A name after `$` is read there, not set.
+    /// is the place of the last word. A name after `$` is read there, not set, except by the
+    /// shell's `${name=value}` and `${name:=value}`.
     fn other_spellings(&self, line: &str) -> Vec<usize> {
         let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
         let words = |s: &str| {
@@ -327,13 +328,15 @@ impl FilePattern {
         found
             .windows(name.len())
             .filter(|w| w.iter().zip(&name).all(|(a, b)| a.1 == b.1))
-            .filter(|w| !line[..w[0].0].trim_end_matches('{').ends_with('$'))
-            .map(|w| &w[w.len() - 1])
-            .filter(|(at, _)| {
-                let after = line[*at..].trim_start_matches(is_word);
-                sets(after)
+            .filter(|w| {
+                let before = &line[..w[0].0];
+                let after = line[w[w.len() - 1].0..].trim_start_matches(is_word);
+                if before.ends_with("${") {
+                    return after.starts_with('=') || after.starts_with(":=");
+                }
+                !before.ends_with('$') && sets(after)
             })
-            .map(|(at, _)| *at)
+            .map(|w| w[w.len() - 1].0)
             .collect()
     }
 

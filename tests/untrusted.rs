@@ -476,6 +476,7 @@ fn a_pin_is_every_match_and_names_one_commit() {
         ("lib={commit}", "LIB: NEW"),
         ("lib={commit}", "\"lib\" : \"NEW\""),
         ("lib={commit}", "[lib]=NEW"),
+        ("lib={commit}", ": ${lib:=NEW}"),
         ("rev = \\\"{commit}\\\"", "rev='NEW'"),
         ("x/lib\\\", rev = \\\"{commit}\\\"", "x/Lib', rev='NEW'"),
         ("lib={commit}", "lib=$X lib=OLD"),
@@ -491,10 +492,10 @@ fn a_pin_is_every_match_and_names_one_commit() {
     }
     // Reading the name, or another name, is no second spelling.
     let used = pinned("pin-used", "lib={commit}", |old, new| {
-        format!("lib={old}\ntest \"$lib\" = x\nother-lib = {new}\nlib_date: 1\nget ${{lib}}: now\n")
+        format!("lib={old}\ntest \"$lib\" = x\nother-lib = {new}\nlib_date: 1\nget ${{lib}}: now ${{lib:-none}}\n")
     });
     assert!(used.stdout.contains("pin lib is release tag v1.0.0"), "{}", used.all());
-    for (n, tail) in ["$X", "~1", "\"x\"", "`x`", "\\"].iter().enumerate() {
+    for (n, tail) in ["$X", "~1", "^2", "\"x\"", "`x`", "\\"].iter().enumerate() {
         let joined = pinned(&format!("pin-joined-{n}"), "lib={commit}", |old, _| format!("lib={old}{tail}\n"));
         assert!(joined.stdout.contains("ERROR pin lib: pin line 1 has"), "{tail}: {}", joined.all());
     }

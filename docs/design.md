@@ -166,6 +166,9 @@ a target, the platform it ships, the checks it needs, and the command that perfo
   `edition.toml` at main's tip. An old release line with another template is deployed from a
   checkout of main. `cut`, `rc`, `tag`, `hotfix finish` and `forward` take the same rule,
   since what may be tagged and which check it needs come from the checkout too.
+  Every remote branch that matches the template counts, whoever created it: Edition has no
+  record of who may open a line. Restrict creating and pushing `release/*` on the remote as
+  you restrict `main`.
 - **Production takes releases.** A prod channel takes a tag named explicitly
   (`refs/tags/v1.4.0`, or `v1.4.0` when no branch has that name); a branch or a bare
   commit is refused even when a release tag points at it. The tag must be on the remote,
@@ -729,7 +732,7 @@ offset. Edition never reads it back.
 | `[checks.C] kind`, `run`, `env`, `history`, `note` | `command` or `parity`; whether the check sees git history |
 | `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version |
 | `[repos.R] path`, `remote`, `final_tag` | another repository that pins point into |
-| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency; wherever the file has the text before the placeholder, comments included, the same plain value must follow, and no line may set the same name in another spelling |
+| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency; wherever the file has the text before the placeholder, comments included, the same plain value must follow, and no line may set the same name in another spelling Edition knows (see the README's residual risks) |
 | `[remotes.R] public` | marks a remote for the content check |
 | `[content] deny`, `allow_paths`, `action` | the content check's patterns (`<word>` matches one word), exempt path globs, `block` (default) or `report` |
 | `[concordance] catalog`, `release` | the Concordance catalog; the release id template (`{version}`). The program is the `concordance` on the run path |

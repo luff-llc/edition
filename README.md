@@ -99,8 +99,9 @@ pull requests are read with gh, and a release is refused when they cannot be rea
 `verify` warns about a release superseded within a week of its tag.
 
 Every plan with outward steps refuses to run from a dirty tree or a detached HEAD, and
-while the remote cannot be read. A staging or prod deploy also needs a checkout that is on
-the remote's `main` or a release line, since the deploy's scripts come from it. Read-only commands work offline and say the remote
+while the remote cannot be read. A staging or prod deploy, `cut`, `rc`, `tag`, `hotfix finish`
+and `forward` also need a checkout that is on the remote's `main` or a release line, since
+their scripts and rules come from it. Read-only commands work offline and say the remote
 state is unverified.
 
 `edition run [--line BRANCH] [--every SECS] -- COMMAND [ARGS...]` requires a clean
@@ -175,7 +176,9 @@ and the variables a channel declares), so a deploy script that needs a credentia
 declare it, and must deploy the commit SHA it is given. Edition's own git and gh calls
 also run with a cleared environment, with repository hooks off, and push to the remote
 URL resolved when the plan was made; the plan shows every destination. The ledger's remote anchor is the
-ledger branch: protect it against force pushes. Per-machine tool directories go in the
+ledger branch: protect it against force pushes. Edition trusts every remote branch named like
+a release line (`release/X.Y`) as it trusts `main`, whoever made it, so restrict on the remote
+who may create or push `release/*` and release tags. Per-machine tool directories go in the
 git-ignored `.edition/local.toml` (`[run] path_prepend`, `path_append`), under the same
 directory rules, and are shown in every plan. If `concordance` is not on the run path, add
 its directory there. The same file's `remote` and `main` say what a deploy takes as main when
@@ -260,9 +263,12 @@ so an edit between dry run and apply invalidates the receipt.
   signed: whoever can push that branch can add one, and `requires`, build numbers and
   `status` believe it. A very high build number there raises every later one of that
   platform, and the highest there is stops them, until the branch is rewritten.
-- A pin is read as text. Edition refuses a file that sets the same name in another
-  spelling, but a pin file that is a program can still compute another value in words the
-  pattern does not cover.
+- A pin is read as text. Edition refuses a file that sets the same name in the other
+  spellings it knows, but it does not know every file format: a comment that holds the
+  released commit can satisfy the check while the build reads another line, written in a way
+  Edition does not recognise or computed by a program. Review changes to pin files.
+- A remote branch named like a release line counts as merged. Edition does not check who
+  created it; the remote's branch rules must.
 - The content check does not see a home path after a single `:` (`/bin:/home/...`), file and
   author names, or the content behind a Git LFS pointer.
 - Locking is POSIX advisory locking, which some network filesystems do not honour.
