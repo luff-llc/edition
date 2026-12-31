@@ -28,8 +28,11 @@ impl Out {
 
 pub fn tmp(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let d = std::env::temp_dir().join(format!("edition-test-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&d).expect("tmp dir");
+    // Two tests can read the same time, so the time alone does not make a name unique.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("edition-test-{name}-{}-{nanos}-{call}", std::process::id()));
+    std::fs::create_dir(&d).expect("tmp dir");
     d.canonicalize().expect("canonical")
 }
 

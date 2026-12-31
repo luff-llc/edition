@@ -246,10 +246,38 @@ fn a_command_that_only_reads_runs_nothing_the_branch_brings() {
         executable(&work, "git", trap);
         let path = path.replace("WORK", &work.display().to_string());
         write(&work, "edition.toml", &format!("{BASE_CONFIG}\n[run]\npath = \"{path}\"\n"));
-        let out = edition(&work, &["status"]);
-        assert!(!work.join("tools/ran").exists() && !work.join("ran").exists(), "the branch's git ran");
-        assert!(out.code == 2 && out.stderr.contains("[run] path"), "{}", out.all());
+        // The second time with this machine's own directory there, which is checked with git first.
+        for _ in 0..2 {
+            let out = edition(&work, &["status"]);
+            assert!(!work.join("tools/ran").exists() && !work.join("ran").exists(), "the branch's git ran");
+            assert!(out.code == 2 && out.stderr.contains("[run] path"), "{}", out.all());
+            write(&work, ".edition/.gitignore", "*\n");
+        }
     }
+}
+
+/// A directory that opens and has no real path cannot be told from one of the checkout's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_path_directory_without_a_real_path_is_refused() {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let (_root, work) = project("no-real-path", BASE_CONFIG, "0.6.0-dev");
+    executable(&work, "tools/git", "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran\"\n");
+    let at = std::fs::metadata(&work).expect("metadata");
+    let gone = work.join("gone");
+    std::fs::create_dir(&gone).expect("mkdir");
+    let open = std::fs::File::open(&gone).expect("open");
+    std::fs::remove_dir(&gone).expect("rmdir");
+    let dir = if cfg!(target_os = "macos") {
+        format!("/.vol/{}/{}/tools", at.dev(), at.ino())
+    } else {
+        format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd())
+    };
+    assert!(Path::new(&dir).is_dir() && Path::new(&dir).canonicalize().is_err(), "{dir}");
+    write(&work, "edition.toml", &format!("{BASE_CONFIG}\n[run]\npath = \"{dir}:/usr/bin:/bin\"\n"));
+    let out = edition(&work, &["status"]);
+    assert!(!work.join("tools/ran").exists(), "the branch's git ran");
+    assert!(out.code == 2 && out.stderr.contains("its real path cannot be read"), "{}", out.all());
 }
 
 /// Linux has no second name for a directory of its own, so this makes one with a mount only it

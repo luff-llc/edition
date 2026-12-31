@@ -773,7 +773,7 @@ pub struct RunPath {
 /// Resolves `[run] path` (or the default) into the `PATH` every command runs with.
 /// A leading `~/` needs `HOME` to be absolute and free of `:`. Every entry must end up
 /// absolute, without `:`, canonical, and not writable by others; entries that do not
-/// exist are dropped. Planning runs git before any receipt exists, so this is checked
+/// exist are dropped, and one that exists but has no real path is refused. Planning runs git before any receipt exists, so this is checked
 /// before anything runs.
 pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<RunPath, String> {
     let p = configured.unwrap_or(crate::steps::DEFAULT_PATH);
@@ -795,7 +795,17 @@ pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<Ru
         }
         let canon = match std::fs::canonicalize(&expanded) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(e) => {
+                use std::io::ErrorKind::{NotADirectory, NotFound};
+                let missing = std::fs::metadata(&expanded).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory));
+                if missing || configured.is_none() {
+                    continue;
+                }
+                // Such as macOS's `/.vol/DEVICE/INODE`, which opens and does not resolve.
+                return Err(format!(
+                    "run.path entry {expanded} is there but its real path cannot be read ({e}); name it by its real path"
+                ));
+            }
         };
         let meta = std::fs::metadata(&canon).map_err(|e| format!("run.path entry {expanded}: {e}"))?;
         if !meta.is_dir() {
@@ -914,7 +924,8 @@ impl Loaded {
         let before = checked_run_path(loaded.cfg.run.path.as_deref(), &trust)
             .or_else(|_| checked_run_path(None, &trust))
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let before = outside_dirs(&loaded.root, &before.path).unwrap_or_default();
+        let before =
+            outside_dirs(&loaded.root, &before.path).map_err(|e| format!("{}: [run] path: {e}", path.display()))?;
         let local = load_local(&loaded.root, &before)?.unwrap_or_default();
         trust.extend(local.run.trust_group_writable.iter().cloned());
         loaded.known_main = (local.remote.unwrap_or_else(d_remote), local.main.unwrap_or_else(d_main));
