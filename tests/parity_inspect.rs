@@ -1,11 +1,32 @@
 mod common;
 
-use common::{edition_env, tmp, Out};
+use common::{edition_env, run_path, tmp, Out};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// A copy of the fixture's project, with its Concordance beside it and not in it.
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity-inspect")
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("create fixture directory");
+        for entry in fs::read_dir(from).expect("read fixture").flatten() {
+            let dest = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &dest);
+            } else {
+                fs::copy(entry.path(), dest).expect("copy fixture file");
+            }
+        }
+    }
+    let root = tmp("parity");
+    let app = root.join("app");
+    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity-inspect"), &app);
+    fs::create_dir(root.join("bin")).expect("create program directory");
+    fs::rename(app.join("concordance"), root.join("bin/concordance")).expect("move the program out");
+    for name in ["ready.toml", "missing-root.toml"] {
+        let text = fs::read_to_string(app.join(name)).expect("read configuration");
+        fs::write(app.join(name), text + &run_path(&root.join("bin"))).expect("write configuration");
+    }
+    app
 }
 
 fn inspect(config: &Path, version: &str) -> Out {
@@ -75,12 +96,8 @@ fn cannot_inspect_an_unknown_release_or_one_without_a_build_matrix() {
 
 #[test]
 fn ready_report_cannot_override_missing_source_evidence() {
-    let dir = tmp("missing-evidence");
-    for file in ["ready.toml", "fake-concordance", "catalog/track.json", "ios/feature.txt"] {
-        let dest = dir.join(file);
-        fs::create_dir_all(dest.parent().expect("parent")).expect("create fixture directory");
-        fs::copy(fixture().join(file), dest).expect("copy fixture file");
-    }
+    let dir = fixture();
+    fs::remove_dir_all(dir.join("Android sources")).expect("remove a root");
     let config = dir.join("ready.toml");
     let out = inspect(&config, "1.2.0");
     assert_eq!(out.code, 2, "{}", out.all());

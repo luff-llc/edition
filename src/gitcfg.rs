@@ -108,6 +108,18 @@ fn resolve_include(target: &str, including: &Path, home: &str) -> Result<PathBuf
     Ok(if p.is_absolute() { p.to_path_buf() } else { including.parent().unwrap_or(Path::new("/")).join(p) })
 }
 
+/// The directory above an existing file, at any height, that lets someone who is neither
+/// root nor you put another file in its place. A group's directory is left to who runs the
+/// machine: Homebrew's own `etc` is one, beside the git it installs.
+fn replaceable_by_others(path: &Path, uid: u32) -> Option<String> {
+    path.ancestors().skip(1).find_map(|d| {
+        let m = std::fs::metadata(d).ok()?;
+        let mode = m.permissions().mode();
+        let open = (m.uid() != 0 && m.uid() != uid) || (mode & 0o002 != 0 && mode & 0o1000 == 0);
+        open.then(|| d.display().to_string())
+    })
+}
+
 /// For a file that does not exist yet: whether the nearest existing directory above it
 /// lets someone else create it.
 fn missing_is_writable_by_others(path: &Path, uid: u32) -> Option<String> {
@@ -203,6 +215,11 @@ pub fn audit(git: &Git) -> Result<Chain, String> {
         if m.permissions().mode() & 0o022 != 0 {
             return Err(format!(
                 "git configuration {shown} ({scope}) is writable by its group or others; refusing to let git contact a remote"
+            ));
+        }
+        if let Some(dir) = replaceable_by_others(&key, uid) {
+            return Err(format!(
+                "git configuration {shown} ({scope}) is in {dir}, where others can replace it; refusing to let git contact a remote"
             ));
         }
         for t in include_targets(git, &key)? {

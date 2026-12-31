@@ -100,7 +100,6 @@ fn registry(name: &str, channel_extra: &str, config_extra: &str, setup: &dyn Fn(
 
 [concordance]
 catalog = "spec/lib"
-bin = "{bin}"
 
 [vars]
 token = ""
@@ -120,8 +119,8 @@ env = {{ TOKEN = "{{var.token}}" }}
 probe = ["scripts/probe.sh", "{{var.out}}"]
 {channel_extra}
 {config_extra}
-"#,
-        bin = out.join("concordance").display(),
+{run}"#,
+        run = run_path(&out),
         out = out.display(),
     );
     let (root, work) = project(name, &cfg, "0.7.0-dev");

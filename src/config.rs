@@ -341,14 +341,16 @@ pub struct ConcordanceCfg {
     pub roots: BTreeMap<String, String>,
     #[serde(default = "d_release_id")]
     pub release: String,
-    #[serde(default = "d_concordance_bin")]
-    pub bin: String,
 }
 
 /// Per-machine settings in `.edition/local.toml` (git-ignored, never committed).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalCfg {
+    /// The remote and the branch that deploys take as main here, when they are not
+    /// `origin` and `main`. No branch brings this file, so none can name itself main.
+    pub remote: Option<String>,
+    pub main: Option<String>,
     #[serde(default)]
     pub run: LocalRun,
 }
@@ -371,9 +373,27 @@ pub const LOCAL_FILE: &str = ".edition/local.toml";
 
 /// Reads `.edition/local.toml`, if present. The file and its directory must be owned by
 /// the current user, not be links, and not be writable by group or others.
-pub fn load_local(root: &Path) -> Result<Option<LocalCfg>, String> {
+///
+/// `path_of_git` is where git is taken from to ask whether it would commit the file.
+pub fn load_local(root: &Path, path_of_git: &str) -> Result<Option<LocalCfg>, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let path = root.join(LOCAL_FILE);
+    // Asked of the whole directory, which also holds receipts and pending outcomes.
+    let git = crate::git::Git::with_env(root, path_of_git, &[]);
+    let kept = std::fs::symlink_metadata(root.join(".edition")).is_ok();
+    if kept {
+        crate::steps::resolve_program("git", root, path_of_git)?;
+    }
+    let in_repo = kept && git.is_repo();
+    if in_repo {
+        // In any case: on a volume that ignores case, `.Edition` is the same directory.
+        let tracked = git.run(&["ls-files", "-z", "--", ":(icase).edition"])?;
+        if let Some(name) = tracked.split('\0').find(|n| !n.is_empty() && *n != ".edition/.gitignore") {
+            return Err(format!(
+                "{name} is tracked by git; `.edition/` is per-machine and must never be committed (git rm --cached it)"
+            ));
+        }
+    }
     let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(None) };
     let uid = current_uid()?;
     for (p, m) in [
@@ -391,18 +411,10 @@ pub fn load_local(root: &Path) -> Result<Option<LocalCfg>, String> {
         }
     }
     // It holds this machine's settings only: refuse it if git would commit it.
-    let git = crate::git::Git::new(root);
-    if git.is_repo() {
-        if git.is_tracked(LOCAL_FILE) {
-            return Err(format!(
-                "{LOCAL_FILE} is tracked by git; it is per-machine and must never be committed (git rm --cached it)"
-            ));
-        }
-        if !git.ok(&["check-ignore", "-q", "--", LOCAL_FILE]) {
-            return Err(format!(
-                "{LOCAL_FILE} is not ignored by git; add `.edition/` to .gitignore (or let Edition create .edition/.gitignore)"
-            ));
-        }
+    if in_repo && !git.ok(&["check-ignore", "-q", "--", LOCAL_FILE]) {
+        return Err(format!(
+            "{LOCAL_FILE} is not ignored by git; add `.edition/` to .gitignore (or let Edition create .edition/.gitignore)"
+        ));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cfg: LocalCfg = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -587,9 +599,6 @@ fn d_block() -> String {
 fn d_release_id() -> String {
     "{version}".into()
 }
-fn d_concordance_bin() -> String {
-    "concordance".into()
-}
 
 /// A loaded and validated configuration with its repository root.
 #[derive(Clone, Debug)]
@@ -613,6 +622,8 @@ pub struct Loaded {
     pub skipped_dirs: Vec<String>,
     /// `PATH` entries added by `.edition/local.toml` on this machine.
     pub local_dirs: Vec<String>,
+    /// The remote and its main branch, as this machine knows them and not as the checkout says.
+    pub known_main: (String, String),
 }
 
 /// The effective user id, without libc: the owner of a file this process just created.
@@ -628,6 +639,66 @@ pub fn current_uid() -> Result<u32, String> {
         uid
     })
     .clone()
+}
+
+/// Refuses a program, or a directory of them, that is part of the checkout `root` is in.
+/// Edition runs git, gh and Concordance unasked, on whatever branch is checked out, so what
+/// a branch brings along must never be one of them.
+pub fn outside_checkout(root: &Path, program: &Path) -> Result<(), String> {
+    let real = |p: &Path| p.canonicalize().map_err(|e| format!("{}: {e}", p.display()));
+    let root = real(root)?;
+    let checkout = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root);
+    // Both where the name is and where it leads: a link in the checkout can name any program.
+    let mut leads = real(program)?;
+    if !leads.is_dir() {
+        leads.pop();
+    }
+    if is_within(program.parent().unwrap_or(program), checkout)? || is_within(&leads, checkout)? {
+        return Err(format!(
+            "{} is inside this checkout; Edition runs only programs from outside it",
+            program.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `dir` is `top` or below it, by what the directories are and not how they are
+/// spelled: macOS shows `/Users` a second time under `/System/Volumes/Data`, and a volume
+/// may ignore case. It goes up by `..`, which the system answers, not by cutting the path.
+fn is_within(dir: &Path, top: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).map_err(|e| format!("{}: {e}", p.display()));
+    let top = id(top)?;
+    let mut at = dir.to_path_buf();
+    let mut here = id(&at)?;
+    while here != top {
+        at.push("..");
+        let above = id(&at)?;
+        if above == here {
+            return Ok(false);
+        }
+        here = above;
+    }
+    Ok(true)
+}
+
+/// The configuration names programs to run, and it is looked for in every directory above:
+/// refuses one that another user of this machine wrote, or could write.
+fn own_file(path: &Path, dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = current_uid()?;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let link = std::fs::symlink_metadata(path).map_err(err)?;
+    let file = std::fs::metadata(path).map_err(err)?;
+    let dir = std::fs::metadata(dir).map_err(err)?;
+    if [&link, &file, &dir].iter().any(|m| m.uid() != 0 && m.uid() != uid) {
+        return Err(format!("{} or its directory belongs to another user; Edition does not read it", path.display()));
+    }
+    let open = |m: &std::fs::Metadata| m.permissions().mode() & 0o002 != 0;
+    if open(&file) || (open(&dir) && dir.permissions().mode() & 0o1000 == 0) {
+        return Err(format!("{} or its directory is writable by everyone; Edition does not read it", path.display()));
+    }
+    Ok(())
 }
 
 /// Why a directory failed the `run.path` rule.
@@ -681,6 +752,15 @@ fn trusted_dir(
     Ok(())
 }
 
+/// `path` when it has a directory and none is inside the checkout `root` is in.
+fn outside_dirs(root: &Path, path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("none of its directories exists or may be used".into());
+    }
+    path.split(':').try_for_each(|d| outside_checkout(root, Path::new(d)))?;
+    Ok(path.to_string())
+}
+
 /// The checked `PATH`, the group-writable directories it trusts, and the default
 /// directories it skipped for being group-writable.
 #[derive(Clone, Debug, Default)]
@@ -693,7 +773,7 @@ pub struct RunPath {
 /// Resolves `[run] path` (or the default) into the `PATH` every command runs with.
 /// A leading `~/` needs `HOME` to be absolute and free of `:`. Every entry must end up
 /// absolute, without `:`, canonical, and not writable by others; entries that do not
-/// exist are dropped. Planning runs git before any receipt exists, so this is checked
+/// exist are dropped, and one that exists but has no real path is refused. Planning runs git before any receipt exists, so this is checked
 /// before anything runs.
 pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<RunPath, String> {
     let p = configured.unwrap_or(crate::steps::DEFAULT_PATH);
@@ -715,7 +795,17 @@ pub fn checked_run_path(configured: Option<&str>, trust: &[String]) -> Result<Ru
         }
         let canon = match std::fs::canonicalize(&expanded) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(e) => {
+                use std::io::ErrorKind::{NotADirectory, NotFound};
+                let missing = std::fs::metadata(&expanded).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory));
+                if missing || configured.is_none() {
+                    continue;
+                }
+                // Such as macOS's `/.vol/DEVICE/INODE`, which opens and does not resolve.
+                return Err(format!(
+                    "run.path entry {expanded} is there but its real path cannot be read ({e}); name it by its real path"
+                ));
+            }
         };
         let meta = std::fs::metadata(&canon).map_err(|e| format!("run.path entry {expanded}: {e}"))?;
         if !meta.is_dir() {
@@ -801,6 +891,7 @@ impl Loaded {
             .map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() })
             .unwrap_or_else(|| PathBuf::from("."));
         let root = root.canonicalize().unwrap_or(root);
+        own_file(path, &root)?;
         let todos = text
             .lines()
             .enumerate()
@@ -825,11 +916,19 @@ impl Loaded {
             trusted_dirs: Vec::new(),
             skipped_dirs: Vec::new(),
             local_dirs: Vec::new(),
+            known_main: (d_remote(), d_main()),
         };
         loaded.validate()?;
-        let local = load_local(&loaded.root)?.unwrap_or_default();
         let mut trust = loaded.cfg.run.trust_group_writable.clone();
+        // Before the local file is trusted, git comes only from directories that pass without it.
+        let before = checked_run_path(loaded.cfg.run.path.as_deref(), &trust)
+            .or_else(|_| checked_run_path(None, &trust))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let before =
+            outside_dirs(&loaded.root, &before.path).map_err(|e| format!("{}: [run] path: {e}", path.display()))?;
+        let local = load_local(&loaded.root, &before)?.unwrap_or_default();
         trust.extend(local.run.trust_group_writable.iter().cloned());
+        loaded.known_main = (local.remote.unwrap_or_else(d_remote), local.main.unwrap_or_else(d_main));
         let rp =
             checked_run_path(loaded.cfg.run.path.as_deref(), &trust).map_err(|e| format!("{}: {e}", path.display()))?;
         // Local entries follow exactly the same rule as configured ones, and are refused,
@@ -848,6 +947,7 @@ impl Loaded {
         loaded.local_dirs =
             pre.path.split(':').chain(post.path.split(':')).filter(|d| !d.is_empty()).map(str::to_string).collect();
         loaded.run_path = dirs.join(":");
+        loaded.check_run_path()?;
         let mut trusted = rp.trusted;
         for t in pre.trusted.into_iter().chain(post.trusted) {
             if !trusted.contains(&t) {
@@ -857,6 +957,14 @@ impl Loaded {
         loaded.trusted_dirs = trusted;
         loaded.skipped_dirs = rp.skipped_group;
         Ok(loaded)
+    }
+
+    /// Refuses a run path that has no directory left (the system would then look in the
+    /// current one) or has one inside the checkout. Asked again when `--root` moves the root.
+    pub fn check_run_path(&self) -> Result<(), String> {
+        outside_dirs(&self.root, &self.run_path)
+            .map(|_| ())
+            .map_err(|e| format!("{}: [run] path: {e}", self.path.display()))
     }
 
     fn validate(&self) -> Result<(), String> {

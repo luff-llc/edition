@@ -373,7 +373,7 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
         if e.product != l.cfg.product && e.action == "deploy" {
             r.warnings.push(format!("ledger {}: product {} is not {}", e.id, e.product, l.cfg.product));
         }
-        if e.result != "ok" {
+        if e.result != "ok" && !e.shipped() {
             continue;
         }
         if git.resolve(&e.commit).is_none() {
@@ -433,7 +433,12 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
     }
     let current = ledger::current_by_channel(&entries);
     for (ch, e) in &current {
-        r.ok.push(format!("{ch} holds {} ({}) since {}", e.ref_, short(&e.commit), e.at));
+        let held = format!("{ch} holds {} ({}) since {}", e.ref_, short(&e.commit), e.at);
+        if e.result == "ok" {
+            r.ok.push(held);
+        } else {
+            r.warnings.push(format!("{held}, and a step after the deploy failed"));
+        }
     }
     concordance_checks(l, &entries, r);
 }
@@ -458,7 +463,7 @@ fn concordance_checks(l: &Loaded, entries: &[ledger::Entry], r: &mut Report) {
     }
     let recorded: Vec<&ledger::Entry> = entries
         .iter()
-        .filter(|e| e.action == "deploy" && e.result == "ok" && e.build.is_some())
+        .filter(|e| e.shipped() && e.build.is_some())
         .filter(|e| e.channel.as_ref().and_then(|c| l.cfg.channels.get(c)).is_some_and(|c| c.platform.is_some()))
         .collect();
     let releases = match crate::concordance::releases(l) {

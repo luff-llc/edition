@@ -5,7 +5,9 @@
 use crate::config::{glob_match, Loaded};
 use crate::git::Git;
 use crate::verify::Report;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, IsTerminal, Read};
+use std::os::unix::ffi::OsStrExt;
 
 /// A deny pattern: literal text where `<word>` matches one run of `[A-Za-z0-9._-]`.
 #[derive(Clone, Debug)]
@@ -69,14 +71,32 @@ impl Pattern {
         true
     }
 
+    fn names_a_path(before: &str) -> bool {
+        let ends = |s: &str| {
+            before.len() >= s.len() && before.as_bytes()[before.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
+        };
+        let mut back = before.chars().rev();
+        let option = back.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && back.next() == Some('-')
+            && !back.next().is_some_and(Self::word);
+        option || ends("file:") || ends("file://")
+    }
+
+    /// False when a text lacks one of the pattern's literal parts, so no line can match.
+    fn may_match(&self, text: &str) -> bool {
+        self.parts.iter().flatten().all(|lit| text.contains(lit.as_str()))
+    }
+
     /// A pattern that starts with `/` is a path: it must start a token (not continue a
-    /// URL or a relative path such as `data/home/...`).
+    /// URL or a relative path such as `data/home/...`). `file:` URLs and a path joined to a
+    /// one-letter option (`-I/...`) name one too.
     pub fn is_match(&self, line: &str) -> bool {
         let path_like = matches!(self.parts.first(), Some(Some(l)) if l.starts_with('/'));
         let mut prev: Option<char> = None;
         for (i, c) in line.char_indices() {
-            let boundary =
-                !path_like || prev.is_none_or(|p| !(Self::word(p) || matches!(p, '/' | ':' | '}' | '$' | '~')));
+            let boundary = !path_like
+                || prev.is_none_or(|p| !(Self::word(p) || matches!(p, '/' | ':' | '}' | '$' | '~')))
+                || Self::names_a_path(&line[..i]);
             if boundary && self.match_at(&line[i..]) {
                 return true;
             }
@@ -110,6 +130,67 @@ pub fn identify(git: &Git, found: Vec<Finding>) -> Vec<Finding> {
     out
 }
 
+fn finding(place: &str, pattern: &str, line: &str) -> Finding {
+    let excerpt = line.trim().chars().take(100).collect();
+    Finding { place: place.to_string(), pattern: pattern.to_string(), excerpt, id: String::new() }
+}
+
+/// What a scan found in one file: `(pattern, line)` for each match, or why it was not read.
+struct Hits {
+    unread: Option<&'static str>,
+    lines: Vec<(String, String)>,
+}
+
+/// A file as a commit leaves it, and as each parent that has it does.
+struct Change {
+    path: String,
+    new: String,
+    old: Vec<String>,
+}
+
+/// The files each of `commits` leaves with content that no parent has at that path. Deleted
+/// files and submodules bring no content.
+fn changes(git: &Git, commits: &[String]) -> Result<HashMap<String, Vec<Change>>, String> {
+    let mut out: HashMap<String, Vec<Change>> = HashMap::new();
+    if commits.is_empty() {
+        return Ok(out);
+    }
+    let args = ["diff-tree", "--stdin", "-r", "-c", "--root", "--raw", "--no-abbrev", "--no-renames", "-z"];
+    let bytes = git.run_input_bytes(&args, &commits.iter().map(|c| format!("{c}\n")).collect::<String>())?;
+    let odd = || "unexpected git diff-tree output".to_string();
+    let known: BTreeSet<&String> = commits.iter().collect();
+    let mut commit = None;
+    let mut fields = bytes.strip_suffix(b"\0").unwrap_or(&bytes).split(|b| *b == 0).filter(|_| !bytes.is_empty());
+    while let Some(f) = fields.next() {
+        let head = std::str::from_utf8(f).map_err(|_| odd())?;
+        let entry = head.trim_start_matches(':');
+        let parents = head.len() - entry.len();
+        if parents == 0 {
+            commit = Some(head.to_string()).filter(|c| known.contains(c));
+            commit.as_ref().ok_or_else(odd)?;
+            continue;
+        }
+        // `:` for each parent, their modes and the new mode, their ids and the new id, status.
+        let path = String::from_utf8_lossy(fields.next().ok_or_else(odd)?).to_string();
+        let f: Vec<&str> = entry.split(' ').collect();
+        if f.len() != 2 * parents + 3 {
+            return Err(odd());
+        }
+        let (modes, ids) = f[..2 * parents + 2].split_at(parents + 1);
+        let holds = |i: usize| modes[i] != "000000" && modes[i] != "160000";
+        if holds(parents) {
+            let old: Vec<String> = (0..parents).filter(|i| holds(*i)).map(|i| ids[i].to_string()).collect();
+            let new = ids[parents].to_string();
+            let list = out.entry(commit.clone().ok_or_else(odd)?).or_default();
+            // The same content under another mode is nothing new.
+            if !old.contains(&new) {
+                list.push(Change { path, new, old });
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub struct Scanner {
     patterns: Vec<Pattern>,
     allow: Vec<String>,
@@ -130,13 +211,7 @@ impl Scanner {
     pub fn scan_line(&self, place: &str, line: &str, out: &mut Vec<Finding>) {
         for p in &self.patterns {
             if p.is_match(line) {
-                let excerpt: String = line.trim().chars().take(100).collect();
-                out.push(Finding {
-                    place: place.to_string(),
-                    pattern: p.source().to_string(),
-                    excerpt,
-                    id: String::new(),
-                });
+                out.push(finding(place, p.source(), line));
             }
         }
     }
@@ -147,61 +222,123 @@ impl Scanner {
         out.push(Finding { place, pattern: UNSCANNED.into(), excerpt: why.into(), id: String::new() });
     }
 
-    /// Commits in `range` (git log arguments): their messages and every line they add.
-    /// Renames are shown as a deletion and an addition, so a file moved out of an allowed
-    /// path is scanned in full. Merges are shown as combined diffs, and a line counts as
-    /// added by the merge only when it is new against every parent (merge-only changes).
+    /// The lines of a file's or message's exact bytes that match, or that it is binary.
+    fn hits(&self, bytes: &[u8]) -> Hits {
+        if bytes.contains(&0) {
+            return Hits { unread: Some("binary file"), lines: Vec::new() };
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let near: Vec<&Pattern> = self.patterns.iter().filter(|p| p.may_match(&text)).collect();
+        let mut lines = Vec::new();
+        if !near.is_empty() {
+            for line in text.lines() {
+                for p in near.iter().filter(|p| p.is_match(line)) {
+                    lines.push((p.source.clone(), line.to_string()));
+                }
+            }
+        }
+        Hits { unread: None, lines }
+    }
+
+    /// The findings of a commit's or an annotated tag's message, from the raw object.
+    fn scan_message(&self, place: &str, object: &[u8], out: &mut Vec<Finding>) {
+        let end = object.windows(2).position(|w| w == b"\n\n").unwrap_or(object.len());
+        let (headers, message) = object.split_at(end);
+        let encoding = headers.split(|b| *b == b'\n').find_map(|h| h.strip_prefix(b"encoding "));
+        if encoding.is_some_and(|e| ![&b"utf-8"[..], b"utf8", b"us-ascii"].contains(&&*e.to_ascii_lowercase())) {
+            return self.unscanned(place.to_string(), "text in another encoding", out);
+        }
+        let hits = self.hits(message);
+        if hits.unread.is_some() {
+            return self.unscanned(place.to_string(), "binary text", out);
+        }
+        out.extend(hits.lines.iter().map(|(p, line)| finding(place, p, line)));
+    }
+
+    /// Commits in `range` (git rev-list arguments): their messages, and every line of a file
+    /// they changed that is not in a parent's version of that file. Files and messages are
+    /// read whole as git stores them and every list is NUL-separated, so nothing in the
+    /// content, a path, or an attribute decides what is scanned. A file moved out of an
+    /// allowed path is scanned in full. A merge is scanned where it differs from every parent.
     /// Binary files are reported as unscanned. Any error fails the scan.
     pub fn scan_commits(&self, git: &Git, range: &[String]) -> Result<Vec<Finding>, String> {
-        let mut args = vec![
-            "log",
-            "--no-show-signature",
-            "-p",
-            "--cc",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--format=%x1e%H%x1f%B%x1f",
-        ];
+        self.scan_range(git, range).map_err(|e| format!("content scan failed: {e}"))
+    }
+
+    fn scan_range(&self, git: &Git, range: &[String]) -> Result<Vec<Finding>, String> {
+        let mut args = vec!["rev-list"];
         args.extend(range.iter().map(String::as_str));
         args.push("--");
-        let out = git.run(&args).map_err(|e| format!("content scan failed: {e}"))?;
+        let commits: Vec<String> = git.run(&args)?.lines().map(str::to_string).collect();
+        let mut messages = Vec::new();
+        git.cat_objects("commit", &commits, &mut |oid, _, data| {
+            let mut object = Vec::new();
+            data.read_to_end(&mut object).map_err(|e| e.to_string())?;
+            let mut found = Vec::new();
+            self.scan_message(&format!("commit {} message", crate::util::short(oid)), &object, &mut found);
+            messages.push(found);
+            Ok(())
+        })?;
+        let mut changes = changes(git, &commits)?;
+        for list in changes.values_mut() {
+            list.retain(|c| !self.allowed(&c.path));
+        }
+        let mut read: HashMap<String, Hits> = HashMap::new();
+        self.read_blobs(git, changes.values().flatten().map(|c| &c.new), &mut read)?;
+        // What a file held before matters only where it holds a match now.
+        let matched = |c: &&Change| read.get(&c.new).is_some_and(|h| !h.lines.is_empty());
+        let before: Vec<String> =
+            changes.values().flatten().filter(matched).flat_map(|c| c.old.iter().cloned()).collect();
+        self.read_blobs(git, before.iter(), &mut read)?;
+
         let mut found = Vec::new();
-        for rec in out.split('\u{1e}') {
-            let mut f = rec.splitn(3, '\u{1f}');
-            let (Some(hash), Some(body), diff) = (f.next(), f.next(), f.next()) else { continue };
-            let hash = crate::util::short(hash.trim()).to_string();
-            for line in body.lines() {
-                self.scan_line(&format!("commit {hash} message"), line, &mut found);
-            }
-            let mut path = String::new();
-            let mut parents = 1usize;
-            for line in diff.unwrap_or("").lines() {
-                if let Some(rest) = line.strip_prefix("diff --git ") {
-                    path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
-                } else if let Some(rest) =
-                    line.strip_prefix("diff --cc ").or_else(|| line.strip_prefix("diff --combined "))
-                {
-                    path = rest.to_string();
-                } else if let Some(p) = line.strip_prefix("+++ ") {
-                    if p != "/dev/null" {
-                        path = p.strip_prefix("b/").unwrap_or(p).to_string();
-                    }
-                } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
-                    if !line.ends_with("and /dev/null differ") && !self.allowed(&path) {
-                        self.unscanned(format!("commit {hash} {path}"), "binary file", &mut found);
-                    }
-                } else if line.starts_with("@@") {
-                    parents = line.chars().take_while(|c| *c == '@').count().saturating_sub(1).max(1);
-                } else if line.len() >= parents
-                    && line.is_char_boundary(parents)
-                    && line[..parents].chars().all(|c| c == '+')
-                    && !line.starts_with("+++ ")
-                    && !self.allowed(&path)
-                {
-                    self.scan_line(&format!("commit {hash} {path}"), &line[parents..], &mut found);
+        for (commit, message) in commits.iter().zip(messages) {
+            found.extend(message);
+            for c in changes.get(commit).into_iter().flatten() {
+                let place = format!("commit {} {}", crate::util::short(commit), c.path);
+                let hits = read.get(&c.new).ok_or("a changed file was not read")?;
+                if let Some(why) = hits.unread {
+                    self.unscanned(place, why, &mut found);
+                    continue;
                 }
+                let was_there = |hit| c.old.iter().any(|o| read.get(o).is_some_and(|h| h.lines.contains(hit)));
+                found.extend(hits.lines.iter().filter(|h| !was_there(h)).map(|(p, line)| finding(&place, p, line)));
+            }
+        }
+        Ok(identify(git, found))
+    }
+
+    fn read_blobs<'a>(
+        &self,
+        git: &Git,
+        oids: impl Iterator<Item = &'a String>,
+        read: &mut HashMap<String, Hits>,
+    ) -> Result<(), String> {
+        let new: BTreeSet<&String> = oids.filter(|o| !read.contains_key(*o)).collect();
+        let new: Vec<String> = new.into_iter().cloned().collect();
+        git.cat_blobs(&new, &mut |oid, size, data| {
+            if size > MAX_SCAN_BYTES as u64 {
+                read.insert(oid.to_string(), Hits { unread: Some("larger than the scan limit"), lines: Vec::new() });
+                return Ok(());
+            }
+            let mut bytes = Vec::new();
+            data.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            read.insert(oid.to_string(), self.hits(&bytes));
+            Ok(())
+        })
+    }
+
+    /// The messages of the annotated tags `oid` names, down to the commit they mark.
+    fn scan_tags(&self, git: &Git, oid: &str) -> Result<Vec<Finding>, String> {
+        let mut found = Vec::new();
+        let mut at = oid.to_string();
+        while git.run(&["cat-file", "-t", &at])? == "tag" {
+            let object = git.run_bytes(&["cat-file", "tag", &at])?;
+            self.scan_message(&format!("tag {} message", crate::util::short(&at)), &object, &mut found);
+            let first = object.split(|b| *b == b'\n').next().unwrap_or_default();
+            at = String::from_utf8_lossy(first.strip_prefix(b"object ").ok_or("a tag names no object")?).to_string();
+            if !crate::util::valid_commit(&at) {
+                return Err("a tag names no object".into());
             }
         }
         Ok(identify(git, found))
@@ -220,23 +357,27 @@ impl Scanner {
     /// unscanned; any error fails the scan.
     pub fn scan_tree(&self, l: &Loaded, git: &Git) -> Result<Vec<Finding>, String> {
         let mut found = Vec::new();
-        let list = git.run(&["ls-files", "-z"]).map_err(|e| format!("content scan failed: {e}"))?;
-        for path in list.split('\0').filter(|p| !p.is_empty()) {
+        let list = git.run_bytes(&["ls-files", "-z"]).map_err(|e| format!("content scan failed: {e}"))?;
+        for raw in list.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let path = &*String::from_utf8_lossy(raw);
             if self.allowed(path) {
                 continue;
             }
+            let full = l.root.join(std::ffi::OsStr::from_bytes(raw));
             // A tracked link is scanned as git stores it (its target text), never followed.
-            if std::fs::symlink_metadata(l.root.join(path)).is_ok_and(|m| m.file_type().is_symlink()) {
-                if let Ok(target) = std::fs::read_link(l.root.join(path)) {
+            if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+                if let Ok(target) = std::fs::read_link(&full) {
                     self.scan_line(&format!("{path} (link)"), &target.display().to_string(), &mut found);
                 }
                 continue;
             }
+            // A submodule: its content is another repository's.
+            if full.is_dir() {
+                continue;
+            }
             // Read one extra byte to detect overflow even if a tracked file grows during the scan.
             let mut bytes = Vec::new();
-            match std::fs::File::open(l.root.join(path))
-                .and_then(|f| f.take(MAX_SCAN_BYTES as u64 + 1).read_to_end(&mut bytes))
-            {
+            match std::fs::File::open(&full).and_then(|f| f.take(MAX_SCAN_BYTES as u64 + 1).read_to_end(&mut bytes)) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("content scan failed: cannot read {path}: {e}")),
@@ -281,7 +422,7 @@ pub fn verify(l: &Loaded, git: &Git, r: &mut Report) {
     }
     let s = Scanner::new(l);
     let block = l.cfg.content.action == "block";
-    let mut push = |msg: String| if block { r.errors.push(msg) } else { r.warnings.push(msg) };
+    let push = |r: &mut Report, msg: String| if block { r.errors.push(msg) } else { r.warnings.push(msg) };
     let tree = match s.scan_tree(l, git) {
         Ok(t) => t,
         Err(e) => {
@@ -291,11 +432,14 @@ pub fn verify(l: &Loaded, git: &Git, r: &mut Report) {
     };
     let mut clean = tree.is_empty();
     if !tree.is_empty() {
-        push(format!(
-            "content: {} line(s) in tracked files match the deny-list:\n        {}",
-            tree.len(),
-            summarize(&tree, 10)
-        ));
+        push(
+            r,
+            format!(
+                "content: {} line(s) in tracked files match the deny-list:\n        {}",
+                tree.len(),
+                summarize(&tree, 10)
+            ),
+        );
     }
     for remote in public {
         let range = vec!["HEAD".to_string(), "--not".to_string(), format!("--remotes={remote}")];
@@ -303,17 +447,20 @@ pub fn verify(l: &Loaded, git: &Git, r: &mut Report) {
             Ok(c) => c,
             Err(e) => {
                 clean = false;
-                push(e);
+                r.errors.push(e);
                 continue;
             }
         };
         if !commits.is_empty() {
             clean = false;
-            push(format!(
-                "content: {} finding(s) in commits not yet on public remote {remote}:\n        {}",
-                commits.len(),
-                summarize(&commits, 10)
-            ));
+            push(
+                r,
+                format!(
+                    "content: {} finding(s) in commits not yet on public remote {remote}:\n        {}",
+                    commits.len(),
+                    summarize(&commits, 10)
+                ),
+            );
         }
     }
     if clean {
@@ -333,14 +480,20 @@ pub fn check_push(l: &Loaded, git: &Git, remote: &str) -> Result<i32, String> {
     }
     let zero = |s: &str| s.chars().all(|c| c == '0');
     let mut ranges: Vec<Vec<String>> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         for line in stdin.lock().lines() {
             let line = line.map_err(|e| e.to_string())?;
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() != 4 || zero(f[1]) {
+            if f.is_empty() || (f.len() == 4 && zero(f[1])) {
                 continue;
             }
+            if f.len() != 4 || !crate::util::valid_commit(f[1]) || git.resolve(f[1]).is_none() {
+                crate::warn!("edition: cannot tell what `{}` would push; push blocked", line.trim());
+                return Ok(1);
+            }
+            tags.push(f[1].to_string());
             if zero(f[3]) || git.resolve(f[3]).is_none() {
                 ranges.push(vec![f[1].to_string(), "--not".into(), format!("--remotes={remote}")]);
             } else {
@@ -353,8 +506,9 @@ pub fn check_push(l: &Loaded, git: &Git, remote: &str) -> Result<i32, String> {
     }
     let s = Scanner::new(l);
     let mut found = Vec::new();
-    for r in &ranges {
-        match s.scan_commits(git, r) {
+    let tagged = tags.iter().map(|t| s.scan_tags(git, t).map_err(|e| format!("content scan failed: {e}")));
+    for scan in ranges.iter().map(|r| s.scan_commits(git, r)).chain(tagged) {
+        match scan {
             Ok(f) => found.extend(f),
             Err(e) => {
                 crate::warn!("edition: {e}; push blocked (the scan fails closed)");
@@ -410,6 +564,11 @@ mod tests {
         assert!(!Pattern::parse("/home/<name>/").is_match("let p = root.join(\"data/home/records/x\")"));
         assert!(!Pattern::parse("/home/<name>/").is_match("http://h/v1/libraries/home/records/batch"));
         assert!(Pattern::parse("/home/<name>/").is_match(&format!("cd /{}/ci/build", "home")));
+        assert!(Pattern::parse("/home/<name>/").is_match(&format!("file:///{}/ci/build", "home")));
+        for before in ["FILE://", "file:", "cc -I", "-L"] {
+            assert!(Pattern::parse("/home/<name>/").is_match(&format!("{before}/{}/ci/build", "home")), "{before}");
+        }
+        assert!(!Pattern::parse("/home/<name>/").is_match("a-b/home/records/x"));
         let lit = Pattern::parse("a <b c");
         assert!(lit.is_match("x a <b c y"));
     }

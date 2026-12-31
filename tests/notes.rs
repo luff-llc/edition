@@ -171,7 +171,7 @@ fn a_claim_lands_only_while_the_number_is_still_free() {
         build: Some("79".into()),
         ..Default::default()
     };
-    let free = |entries: &[ledger::Entry]| match ledger::next_build(entries, "ios", 78) {
+    let free = |entries: &[ledger::Entry]| match ledger::next_build(entries, "ios", 78)? {
         79 => Ok(()),
         n => Err(format!("taken, next {n}")),
     };
@@ -202,8 +202,7 @@ fn a_number_taken_while_the_plan_is_made_stops_the_build() {
         "concordance",
         "#!/bin/sh\nhere=\"$(dirname \"$0\")\"\nif [ -e \"$here/now\" ]; then rm \"$here/now\"; git --git-dir=\"$here/theirs.git\" push -q \"$(cat \"$here/url\")\" edition/ledger; fi\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.1\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]}]}' > \"$out\"\n",
     );
-    let bin = bins.join("concordance");
-    let a = app("claim-late", &format!("\n[concordance]\ncatalog = \"spec\"\nbin = \"{}\"\n", bin.display()));
+    let a = app("claim-late", &format!("\n[concordance]\ncatalog = \"spec\"\n{}", run_path(&bins)));
     a.note("speed", &feature("Listen faster.", "item = \"player.speed\""));
     a.push("A feature");
     let origin = a.work.parent().expect("root").join("origin.git").display().to_string();
@@ -789,7 +788,7 @@ fn concordance_says_which_version_a_feature_is_planned_for() {
         "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --out) shift; out=\"$1\";; esac; shift; done\nprintf '%s' '{\"releases\":[{\"id\":\"1.3.1\",\"state\":\"planned\",\"carries\":[{\"id\":\"player.speed\"}]},{\"id\":\"1.4.0\",\"state\":\"idea\",\"carries\":[{\"id\":\"player.video\"}]}]}' > \"$out\"\n",
     );
     let bin = bins.join("concordance");
-    let catalog = format!("{STORE}\n[concordance]\ncatalog = \"spec\"\nbin = \"{}\"\n", bin.display());
+    let catalog = format!("{STORE}\n[concordance]\ncatalog = \"spec\"\n{}", run_path(&bins));
     let a = app("feature-item", &catalog);
     a.note("speed", &feature("Listen faster.", "item = \"player.speed\""));
     a.push("Planned for now");

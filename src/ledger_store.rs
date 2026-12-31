@@ -41,6 +41,12 @@ impl<'a> Store<'a> {
         self.git.show(commit, FILE).unwrap_or_default()
     }
 
+    /// The ledger file at a commit, as git stores it.
+    fn exact_text(&self, commit: &str) -> Result<String, String> {
+        let bytes = self.git.run_bytes(&["cat-file", "blob", &format!("{commit}:{FILE}")])?;
+        String::from_utf8(bytes).map_err(|_| format!("{FILE} is not UTF-8 text"))
+    }
+
     /// The local copy's tip, if any.
     pub fn cached(&self) -> Option<String> {
         self.git.resolve(CACHE)
@@ -92,6 +98,8 @@ impl<'a> Store<'a> {
             _ => {}
         }
         if let Some(t) = &tip {
+            // Nothing becomes the local copy before all of it is known to be readable: the
+            // copy only ever moves forward, so a bad one could not be put back.
             if self.cached().as_deref() != Some(t.as_str()) {
                 self.validate_new(self.cached().as_deref(), t)?;
             }
@@ -117,15 +125,17 @@ impl<'a> Store<'a> {
     ///
     /// It reads one `git log -p` stream and checks each commit's diff (the appended
     /// lines) against a running chain state, so the cost grows with the number of
-    /// entries, not with their square.
+    /// entries, not with their square. A diff is text its author chose, so it proves nothing
+    /// alone: the stream must hold exactly the commits git lists, and the entries read from it
+    /// must add up to the tip's file, byte for byte, which must parse as a whole.
     pub fn validate_new(&self, seen: Option<&str>, tip: &str) -> Result<(), String> {
         let bad = |c: &str, why: &str| {
             format!("the {} branch has an invalid commit {}: {why}", self.branch, crate::util::short(c))
         };
         // The state after `seen`, which was validated when it was first seen.
-        let (mut last_hash, mut ids, mut lines) = match seen {
+        let (mut last_hash, mut ids, mut whole) = match seen {
             Some(s) => {
-                let text = self.text_at(s);
+                let text = self.exact_text(s).map_err(|e| bad(s, &e))?;
                 let entries =
                     ledger::parse_ledger(&text).map_err(|e| bad(s, &format!("its ledger does not parse: {e}")))?;
                 let last = match entries.last() {
@@ -133,30 +143,35 @@ impl<'a> Store<'a> {
                     None => ledger::GENESIS.to_string(),
                 };
                 let ids: std::collections::HashSet<String> = entries.into_iter().map(|e| e.id).collect();
-                (last, ids, text.lines().count())
+                (last, ids, text)
             }
-            None => (ledger::GENESIS.to_string(), std::collections::HashSet::new(), 0usize),
+            None => (ledger::GENESIS.to_string(), std::collections::HashSet::new(), String::new()),
         };
+        let mut lines = whole.lines().count();
         let range = match seen {
             Some(s) => format!("{s}..{tip}"),
             None => tip.to_string(),
         };
-        let out = self.git.run(&[
+        let listed = self.git.run(&["log", "--first-parent", "--reverse", "--format=%H %P", &range, "--"])?;
+        let out = self.git.run_bytes(&[
             "log",
             "--first-parent",
             "--reverse",
             "--root",
             "-p",
+            "--text",
+            "--no-textconv",
             "-U0",
             "--no-renames",
             "--no-ext-diff",
             "--no-color",
             "--format=%x1e%H %P",
             &range,
+            "--",
         ])?;
+        let out = String::from_utf8(out).map_err(|_| bad(tip, "the ledger's history is not UTF-8 text"))?;
         let mut first = true;
-        for rec in out.split('\u{1e}').filter(|r| !r.trim().is_empty()) {
-            let (head, diff) = rec.split_once('\n').unwrap_or((rec, ""));
+        for (head, diff) in records(&out, &listed).map_err(|e| bad(tip, e))? {
             let mut ids_in_head = head.split(' ').filter(|x| !x.is_empty());
             let c = ids_in_head.next().unwrap_or("").to_string();
             let parents: Vec<&str> = ids_in_head.collect();
@@ -169,7 +184,7 @@ impl<'a> Store<'a> {
             first = false;
             let mut added: Vec<&str> = Vec::new();
             let mut files = 0;
-            for line in diff.lines() {
+            for line in diff.split('\n') {
                 if let Some(rest) = line.strip_prefix("diff --git ") {
                     files += 1;
                     if rest != format!("a/{FILE} b/{FILE}") {
@@ -237,7 +252,15 @@ impl<'a> Store<'a> {
             }
             last_hash = ledger::entry_hash(self.git, e)?;
             lines += added.len();
+            for line in added {
+                whole.push_str(line);
+                whole.push('\n');
+            }
         }
+        if whole != self.exact_text(tip).map_err(|e| bad(tip, &e))? {
+            return Err(bad(tip, "its ledger is not the entries its history adds"));
+        }
+        ledger::parse_ledger(&whole).map_err(|e| bad(tip, &format!("its ledger does not parse: {e}")))?;
         Ok(())
     }
 
@@ -348,5 +371,36 @@ impl<'a> Store<'a> {
             .lines()
             .map(|c| (c.to_string(), self.text_at(c)))
             .collect()
+    }
+}
+
+/// Each commit's `HASH PARENTS` line and diff from a `git log -p` stream whose records start
+/// with a separator byte. The text of a diff can hold that byte too, so the records must be
+/// exactly the commits `listed`, in order.
+fn records<'a>(stream: &'a str, listed: &str) -> Result<Vec<(&'a str, &'a str)>, &'static str> {
+    let records: Vec<(&str, &str)> =
+        stream.split('\u{1e}').skip(1).map(|r| r.split_once('\n').unwrap_or((r, ""))).collect();
+    if !records.iter().map(|(head, _)| head.trim_end()).eq(listed.lines().map(str::trim_end)) {
+        return Err("its commits' text does not match the list of commits");
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::records;
+
+    #[test]
+    fn the_stream_holds_exactly_the_listed_commits() {
+        let stream = "\u{1e}aa \n+one\n\u{1e}bb aa\n+two\n";
+        assert_eq!(records(stream, "aa\nbb aa"), Ok(vec![("aa ", "+one\n"), ("bb aa", "+two\n")]));
+        for (what, stream, listed) in [
+            ("a commit made up in the text", "\u{1e}aa\n+one\n\u{1e}bb aa\n+two\n", "aa"),
+            ("a commit left out", "\u{1e}aa\n+one\n", "aa\nbb aa"),
+            ("another commit", "\u{1e}aa\n+one\n\u{1e}cc aa\n", "aa\nbb aa"),
+            ("another order", "\u{1e}bb aa\n\u{1e}aa\n", "aa\nbb aa"),
+        ] {
+            assert!(records(stream, listed).is_err(), "{what}");
+        }
     }
 }

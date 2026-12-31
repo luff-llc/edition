@@ -150,6 +150,80 @@ impl Ctx {
         p
     }
 
+    /// Refuses a checkout that says for itself what main or a release line is: main is what
+    /// this machine knows it as, and a release line is what main's own configuration says.
+    fn same_names_as_main(&self, view: &RemoteView) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct Names {
+            #[serde(default)]
+            lines: BranchName,
+        }
+        #[derive(Default, serde::Deserialize)]
+        struct BranchName {
+            branch: Option<String>,
+        }
+        let l = &self.l;
+        let (remote, main) = &l.known_main;
+        if (&l.cfg.remote, &l.cfg.main) != (remote, main) {
+            return Err(format!(
+                "{} takes {}/{} as main, and this machine takes {remote}/{main}; if the file is right, set `remote` and `main` in {} here",
+                l.path.display(),
+                l.cfg.remote,
+                l.cfg.main,
+                crate::config::LOCAL_FILE
+            ));
+        }
+        // A file from outside this repository is one the operator chose, not the checkout.
+        let dir = l.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let there = Git::with_env(dir, &l.run_path(), &l.cfg.run.tool_env);
+        let repository = |g: &Git| g.run(&["rev-parse", "--absolute-git-dir"]).ok();
+        if repository(&there) != repository(&self.git) {
+            return Ok(());
+        }
+        let tip = view.branch(main).ok_or(format!("{remote}/{main} is not known here (fetch first)"))?;
+        let name = l.path.file_name().unwrap_or_default().to_string_lossy();
+        let text = there
+            .show(tip, &format!("./{name}"))
+            .ok_or(format!("{remote}/{main} at {} has no {name} that can be read here (merge it there first, or fetch if this clone is behind)", short(tip)))?;
+        let names: Names = toml::from_str(&text).map_err(|e| format!("{name} on {remote}/{main}: {e}"))?;
+        let lines = names.lines.branch.unwrap_or_else(|| crate::config::Lines::default().branch);
+        if lines != l.cfg.lines.branch {
+            return Err(format!(
+                "this checkout says release lines are `{}`, and {remote}/{main} says `{lines}`; deploy from a checkout of {remote}/{main}",
+                l.cfg.lines.branch
+            ));
+        }
+        Ok(())
+    }
+
+    /// HEAD's commit and where the remote has it: on main, on a release line, or as the
+    /// commit being deployed. Anything else is a branch nobody merged, whose rules (what may
+    /// be tagged, which check a release needs) and scripts nothing outward may follow.
+    fn merged_checkout(&self, view: &RemoteView, deployed: &str) -> Result<String, String> {
+        self.same_names_as_main(view)?;
+        let head = self.git.resolve("HEAD").ok_or("there is no commit yet")?;
+        let l = &self.l;
+        let merged = view
+            .branches
+            .iter()
+            .filter(|(name, _)| {
+                let line = l.line_branch.matches(name);
+                let line = line.as_deref().and_then(|c| crate::version::Template::get(c, "line"));
+                *name == l.cfg.main || line.is_some_and(|line| parse_line(line).is_ok())
+            })
+            .find(|(_, tip)| self.git.is_ancestor(&head, tip));
+        match merged {
+            Some((name, _)) => Ok(format!("{head} on {name}")),
+            None if head == deployed => Ok(format!("{head}, the deployed commit")),
+            None => Err(format!(
+                "this checkout ({}) is on neither {}/{} nor a release line, and its scripts and rules would be the ones used; check out one of them (fetch first if it moved)",
+                short(&head),
+                l.cfg.remote,
+                l.cfg.main
+            )),
+        }
+    }
+
     fn input_problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         if !valid_actor(&self.by) {
@@ -449,7 +523,7 @@ impl Ctx {
         e.id = format!("{}/{}", e.id, &receipt[..8.min(receipt.len())]);
         e.receipt = Some(receipt.to_string());
         self.store().append_if(&plan.remote, push_url, &e, &|entries| {
-            let next = ledger::next_build(entries, &c.platform, c.after);
+            let next = ledger::next_build(entries, &c.platform, c.after)?;
             if next == c.build {
                 return Ok(());
             }
@@ -669,7 +743,8 @@ pub fn status(c: &Ctx) -> Res {
                     (Tier::Staging, Some(_)) => ", behind main",
                     _ => "",
                 };
-                format!("{} ({}) {}{freshness}", e.ref_, short(&e.commit), e.at)
+                let failed = if e.result == "ok" { "" } else { ", a step after the deploy failed" };
+                format!("{} ({}) {}{freshness}{failed}", e.ref_, short(&e.commit), e.at)
             })
             .unwrap_or_else(
                 || if ch.tier == Tier::Dev { "not recorded (dev)".into() } else { "nothing recorded".into() },
@@ -1017,6 +1092,7 @@ pub fn cut(c: &Ctx, line: &str) -> Res {
     if c.git.local_branch_exists(&branch) {
         problems.push(format!("a local branch {branch} already exists"));
     }
+    problems.extend(c.merged_checkout(&view, "").err());
     let Some(main_tip) = view.branch(&l.cfg.main).map(str::to_string) else {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
     };
@@ -1248,6 +1324,7 @@ fn tag_plan(c: &Ctx, version: &str, pre: bool) -> Res {
     let mut problems = c.input_problems();
     problems.extend(c.clean_problems());
     let view = c.live_view()?;
+    problems.extend(c.merged_checkout(&view, "").err());
     let Some(t) = tag_parts(c, &view, version, pre, &mut problems) else { return refuse(&problems) };
     let title = format!("{} {} at {}", if pre { "Pre-release" } else { "Release" }, t.name, short(&t.commit));
     let mut plan = Plan::new(&title, &c.l.cfg.remote);
@@ -1324,6 +1401,7 @@ pub fn hotfix_finish(c: &Ctx, version: &str) -> Res {
     let mut problems = c.input_problems();
     problems.extend(c.clean_problems());
     let view = c.live_view()?;
+    problems.extend(c.merged_checkout(&view, "").err());
     let Some(t) = tag_parts(c, &view, version, false, &mut problems) else { return refuse(&problems) };
     let Some(main_tip) = view.branch(&l.cfg.main).map(str::to_string) else {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
@@ -1418,6 +1496,10 @@ pub fn forward(c: &Ctx) -> Res {
     let Some(main_tip) = view.branch(&l.cfg.main).map(str::to_string) else {
         return refuse(&[format!("{} has no {} branch", l.cfg.remote, l.cfg.main)]);
     };
+    if let Err(e) = c.merged_checkout(&view, "") {
+        problems.push(e);
+        return refuse(&problems);
+    }
     let mut plan = Plan::new("Forward merges", &l.cfg.remote);
     if let Err(e) = c.bind(&mut plan, &view) {
         return refuse(&[e]);
@@ -1604,6 +1686,15 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     if !valid_commit(&commit) || c.git.resolve(&commit).is_none() {
         return refuse(&[format!("{} is not in this clone; fetch first", short(&commit))]);
     }
+    // The channel's command, its checks' configuration and the rules themselves come from this
+    // checkout, so it must be one that was merged.
+    let mut checkout = None;
+    if !dev {
+        match c.merged_checkout(&view, &commit) {
+            Ok(at) => checkout = Some(at),
+            Err(e) => problems.push(e),
+        }
+    }
     let mut verdict = policy::check_tier(l, &c.git, &view, ch.tier, ch.allow_prerelease, r, &commit);
     problems.extend(verdict.violations.clone());
     if [ch.run.join(" "), ch.probe.join(" "), ch.target.clone()].iter().any(|t| t.contains(crate::config::TODO_MARK)) {
@@ -1633,11 +1724,14 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
                     "{p} build numbers come from the ledger, so --build is not taken (raise platforms.{p}.build_after past numbers used elsewhere)"
                 ));
             }
-            Some(ledger::build_to_move(&entries, p, channel, &commit).unwrap_or_else(|| {
-                let next = ledger::next_build(&entries, p, after);
-                claimed = Some((p.to_string(), after, next));
-                next.to_string()
-            }))
+            match (ledger::build_to_move(&entries, p, channel, &commit), ledger::next_build(&entries, p, after)) {
+                (Some(moved), _) => Some(moved),
+                (None, Ok(next)) => {
+                    claimed = Some((p.to_string(), after, next));
+                    Some(next.to_string())
+                }
+                (None, Err(e)) => return refuse(&[e]),
+            }
         }
         None => c.build.clone().or_else(|| ch.platform.as_deref().and_then(|p| platform_build(l, &c.git, p, &commit))),
     };
@@ -1752,6 +1846,10 @@ pub fn deploy(c: &Ctx, channel: &str, r: &str) -> Res {
     }
     if let Some(a) = &c.approved_by {
         plan.fact("approved-by", a);
+    }
+    if let Some(at) = &checkout {
+        plan.fact("checkout", at);
+        gate_evidence.push(format!("run from checkout {at}"));
     }
     if l.cfg.notes.is_some() {
         plan.fact("notes", &notes);
@@ -1937,6 +2035,13 @@ pub fn promote(c: &Ctx, from: &str, to: &str) -> Res {
     let Some((_, held)) = current.iter().find(|(n, _)| n == from) else {
         return refuse(&[format!("the ledger records nothing on {from}")]);
     };
+    if held.result != "ok" {
+        return refuse(&[format!(
+            "{from} holds {} ({}), and a step after that deploy failed; deploy it there again before it moves on",
+            held.ref_,
+            short(&held.commit)
+        )]);
+    }
     let to_ch = l.cfg.channels.get(to).ok_or_else(|| format!("no channel `{to}`"))?;
     let r = match to_ch.tier {
         Tier::Prod => {

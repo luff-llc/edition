@@ -158,6 +158,17 @@ a target, the platform it ships, the checks it needs, and the command that perfo
   a branch. "The tip" is the remote's live head, read when the plan is made and again
   just before the deploy command runs. This applies alike to a staging server, TestFlight internal testing and Play
   internal testing.
+- **From a merged checkout.** The channel's command, its scripts and the rules come from the
+  checkout, not from the commit it deploys. So a staging or prod deploy is refused unless HEAD
+  is on the remote's `main` or on a release line, and the ledger entry's evidence names it.
+  The checkout does not say what those are: main is `origin/main`, or what
+  `.edition/local.toml` names, and the release line template must be the one in
+  `edition.toml` at main's tip. An old release line with another template is deployed from a
+  checkout of main. `cut`, `rc`, `tag`, `hotfix finish` and `forward` take the same rule,
+  since what may be tagged and which check it needs come from the checkout too.
+  Every remote branch that matches the template counts, whoever created it: Edition has no
+  record of who may open a line. Restrict creating and pushing `release/*` on the remote as
+  you restrict `main`.
 - **Production takes releases.** A prod channel takes a tag named explicitly
   (`refs/tags/v1.4.0`, or `v1.4.0` when no branch has that name); a branch or a bare
   commit is refused even when a release tag points at it. The tag must be on the remote,
@@ -296,11 +307,15 @@ path_append = []
 trust_group_writable = []
 ```
 
+`remote` and `main` at the top of the same file name the remote and branch this machine
+takes as main for deploys, when they are not `origin` and `main`.
+
 The entries follow exactly the same directory rule as `[run] path`, with this file's
 `trust_group_writable` added to the committed one; a failing entry refuses the
 configuration. The file and `.edition/` must be owned by the user, not be links, and not
-be writable by group or others, and Edition refuses the file if git tracks it or does not
-ignore it (Edition writes `.edition/.gitignore` when it creates the directory). Plans print `local path entries: ...`, and the entries
+be writable by group or others, and Edition refuses the file if git does not ignore it. It
+refuses to run while git tracks anything in `.edition/` other than its `.gitignore`, whatever
+the upper or lower case of the name (Edition writes `.edition/.gitignore` when it creates the directory). Plans print `local path entries: ...`, and the entries
 are part of the plan hash, so a receipt still binds what will run.
 
 A file, rather than environment variables such as `EDITION_PATH_PREPEND`, because it is
@@ -355,8 +370,20 @@ Edition's own git and gh calls, read-only or outward, are bound the same way:
   `receivepack`, `uploadpack`). An edit to any file between dry run and apply
   invalidates the receipt. The plan prints the bound files and the names of the bound
   settings.
-- Every git call forces `core.hooksPath=/dev/null`, `core.fsmonitor=false` and
-  `protocol.ext.allow=never`, and names its subcommand explicitly.
+  An existing file is also refused when a directory above it, at any height, belongs to
+  another user or lets everyone write (unless sticky), since the file could be replaced
+  there. A group-writable directory is not refused: Homebrew's `etc` is one.
+- Every git call forces `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
+  `protocol.ext.allow=never` and `safe.bareRepository=explicit` (so a bare repository
+  committed as files is never read; it needs git 2.38 or newer), ignores replaced objects and grafts, and names its
+  subcommand explicitly.
+- **Nothing from the checkout.** `status`, `notes`, `verify` and the other commands that only
+  read run git, gh and Concordance on whatever branch is checked out. Those programs never
+  come from the checkout: a `[run] path` directory inside it (compared by device and inode,
+  not by name), or a path with no directory left, refuses the configuration. `concordance`
+  is found on that path like git, and `edition.toml` cannot name another. Edition does not
+  read an `edition.toml` that another user owns or everyone can write. Concordance gets the cleared environment too. `edition reuse key`
+  does run the `[reuse]` probes, as `edition reuse` would with the same command.
 - When a plan is made, the remote is resolved to its effective fetch and push URLs (after
   `insteadOf`, `pushInsteadOf` and `pushurl`). Reads, re-checks and pushes use those URLs,
   never the remote's name, and the URLs are part of the plan hash: a configuration change
@@ -532,7 +559,9 @@ A repository that embeds another declares the pin: the file, a pattern with `{co
 `{tag}`, and the repository it points into. `verify` resolves each pin in that
 repository and fails when the commit is on no remote branch or tag, or is not the commit
 of a final release tag, or (online) when that tag is not on the remote. A prod deploy
-refuses on the same conditions, reading the pin file at the commit being deployed. This
+refuses on the same conditions, reading the pin file at the commit being deployed. Every
+match of the pattern in the file counts, in a comment too, and all must agree. `{commit}` is
+a commit id (7 digits or more) and `{tag}` a tag; a branch name is refused. This
 is what makes "the app shipped against an SDK commit that exists only on one laptop"
 detectable.
 
@@ -594,7 +623,9 @@ written.
   one rendered entry, the entry chains to the one before and repeats no id, and a merge
   or a second root is refused. A branch seen for the first time is validated from its
   first commit, which must start at the genesis value. A missing or unreadable file fails
-  closed, and the refusal names the commit. Validation reads one `git log -p` stream and
+  closed, and the refusal names the commit. The stream must hold exactly the commits git
+  lists, and the entries read from it must equal the tip's file byte for byte and parse as a
+  whole, before the local copy moves; so a refused branch can always be put back. Validation reads one `git log -p` stream and
   checks each commit's appended lines against a running chain state, so its cost is
   linear: a first sync of a 5,000-entry branch took about 4.6 s in a debug build on an
   Apple-silicon laptop (`validation_cost_for_5000_entries`, run with `--ignored`). Offline, `verify` says the anchor is
@@ -603,9 +634,10 @@ written.
 - **Reading.** `status`, `ledger`, `promote` and the `requires` gate read the branch
   (synchronised first when the remote is read, as it always is for outward plans).
 - Dev-tier deploys are never recorded.
-- `verify` checks every successful entry: its commit is reachable from the remote; a
+- `verify` checks every entry whose outward step succeeded, `partial` ones included: its commit is reachable from the remote; a
   staging entry's commit is on `main`; a prod entry's ref is a release tag at that commit.
-- "What is deployed where" is the latest successful entry per channel; `status` also says
+- "What is deployed where" is the latest entry per channel whose deploy reached it, and says
+  so when a later step failed; `promote` does not move such a one on. `status` also says
   whether each staging channel is current with `main`.
 - **Migration.** A repository with an in-tree ledger file (`ledger`, default
   `releases/ledger.toml`) gets a warning from `verify`; `edition ledger migrate` (a dry run
@@ -618,13 +650,15 @@ written.
 Remotes may be marked `public = true`. What would be published to one is scanned for a
 deny-list: by default notes addressed to a named person, unanswered to-do markers,
 home-directory paths and private-key headers. The scan covers every commit reachable
-from what is pushed and from nothing the remote already has: commit messages and every
-added line, with renames shown as a deletion plus an addition (so a file moved out of an
-exempt path is scanned in full) and merges as combined diffs (a line counts as added by a
-merge only when it is new against every parent).
+from what is pushed and from nothing the remote already has: commit messages, the messages of
+pushed annotated tags, and every line of a changed file that no parent has in that file. So a
+file moved out of an exempt path is scanned in full, and a merge only where it differs from
+every parent. Messages and files are read whole, as git stores them, not from a diff or a log,
+so no byte, path or attribute can end the scan early.
 
 The scan fails closed: if git cannot produce the history, the plan, push or `verify`
-fails. Content it cannot read as text (binary files, and in the tree files over 16 MB) is
+fails. Content it cannot read as text (binary files, messages with a NUL byte or in another
+encoding than UTF-8, and in the tree files over 16 MB) is
 reported as an `unscanned` finding, which blocks like any other unless its path is listed
 in `[content] allow_paths` or it is allowed by id for one run.
 
@@ -698,13 +732,13 @@ offset. Edition never reads it back.
 | `[checks.C] kind`, `run`, `env`, `history`, `note` | `command` or `parity`; whether the check sees git history |
 | `[channels.C] tier`, `kind`, `target`, `platform`, `checks`, `requires`, `approval`, `allow_prerelease`, `run`, `env`, `probe`, `probe_env`, `note` | a place a build can go; `kind = "registry"` publishes a library, whose build is its version |
 | `[repos.R] path`, `remote`, `final_tag` | another repository that pins point into |
-| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency |
+| `[[pins]] name`, `file`, `pattern`, `repo` | a pinned dependency; wherever the file has the text before the placeholder, comments included, the same plain value must follow, and no line may set the same name in another spelling Edition knows (see the README's residual risks) |
 | `[remotes.R] public` | marks a remote for the content check |
 | `[content] deny`, `allow_paths`, `action` | the content check's patterns (`<word>` matches one word), exempt path globs, `block` (default) or `report` |
-| `[concordance] catalog`, `release`, `bin` | the Concordance catalog; the release id template (`{version}`) |
+| `[concordance] catalog`, `release` | the Concordance catalog; the release id template (`{version}`). The program is the `concordance` on the run path |
 | `[concordance.roots]` | checkout paths keyed by Concordance platform ID, relative to the repository root or absolute. `edition parity inspect <version>` requires an entry for each platform in the release’s builds. It runs `concordance validate --require-roots` with all configured roots, then reports catalog readiness and the reasons for open items. |
 | `[vars] NAME` | values for `{var.NAME}`; an empty value must come from `EDITION_VAR_NAME` on the machine and is treated as secret |
-| `[run] path` | `PATH` for every command Edition runs, including git and gh: absolute directories, or under `~/` (which needs an absolute, colon-free `HOME`); each is canonicalized and missing ones are dropped. The entry and every ancestor up to `/` must be owned by root or the current user; none may be writable by others (an ancestor may be, if sticky); none may be group-writable (an ancestor may be, if sticky) unless its exact canonical path is in `trust_group_writable`. A configured entry that fails refuses the configuration; the built-in default skips such directories, and a program that is then not found is reported with the skipped group-writable directories |
+| `[run] path` | `PATH` for every command Edition runs, including git and gh: absolute directories, or under `~/` (which needs an absolute, colon-free `HOME`); each is canonicalized, missing ones are dropped, and one that exists but has no readable real path is refused. The entry and every ancestor up to `/` must be owned by root or the current user; none may be writable by others (an ancestor may be, if sticky); none may be group-writable (an ancestor may be, if sticky) unless its exact canonical path is in `trust_group_writable`. A configured entry that fails refuses the configuration; the built-in default skips such directories, and a program that is then not found is reported with the skipped group-writable directories |
 | `[run] trust_group_writable` | exact canonical paths of group-writable directories to allow in `path` (for example `/opt/homebrew/bin`); each one in use is printed with the plan and part of its hash |
 | `[run] tool_env` | variables git and gh may inherit, such as `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GPG_TTY`, `GNUPGHOME` |
 | `[receipts] ttl_minutes` | receipt lifetime, 1 to 60 (default 30) |
