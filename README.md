@@ -99,8 +99,8 @@ pull requests are read with gh, and a release is refused when they cannot be rea
 `verify` warns about a release superseded within a week of its tag.
 
 Every plan with outward steps refuses to run from a dirty tree or a detached HEAD, and
-while the remote cannot be read. A staging or prod deploy, `cut`, `rc`, `tag`, `hotfix finish`
-and `forward` also need a checkout that is on the remote's `main` or a release line, since
+while the remote cannot be read. A staging or prod deploy, `cut`, `rc`, `tag`, `hotfix finish`,
+`forward`, `ledger migrate` and `ledger reconcile` also need a checkout that is on the remote's `main` or a release line, since
 their scripts and rules come from it. Read-only commands work offline and say the remote
 state is unverified.
 

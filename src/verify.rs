@@ -65,7 +65,8 @@ pub fn run(l: &Loaded, online: bool) -> Report {
     ledger_checks(l, &git, &view, &mut r);
     if let Some(tip) = view.branch(&l.cfg.main).filter(|_| l.cfg.notes.is_some()) {
         // A ledger that cannot be read is reported by its own check above.
-        let entries = crate::ledger_store::Store::new(&git, &l.cfg.ledger_branch).load_local().unwrap_or_default();
+        let entries =
+            crate::ledger_store::Store::new(&git, &l.cfg.remote, &l.cfg.ledger_branch).load_local().unwrap_or_default();
         match crate::notes::read(l, &git, &entries, tip) {
             Ok(n) => r.ok.push(format!("{} release note(s) on {} are well formed", n.len(), l.cfg.main)),
             Err(bad) => r.errors.extend(bad),
@@ -306,7 +307,7 @@ fn pins(l: &Loaded, git: &Git, online: bool, r: &mut Report) {
 }
 
 fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
-    let store = crate::ledger_store::Store::new(git, &l.cfg.ledger_branch);
+    let store = crate::ledger_store::Store::new(git, &l.cfg.remote, &l.cfg.ledger_branch);
     let branch = l.cfg.ledger_branch.clone();
     match crate::pending::Pending::at(&l.root).list() {
         Ok(runs) => {

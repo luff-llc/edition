@@ -386,8 +386,10 @@ pub fn load_local(root: &Path, path_of_git: &str) -> Result<Option<LocalCfg>, St
     }
     let in_repo = kept && git.is_repo();
     if in_repo {
-        // In any case: on a volume that ignores case, `.Edition` is the same directory.
-        let tracked = git.run(&["ls-files", "-z", "--", ":(icase).edition"])?;
+        // In any case: on a volume that ignores case, `.Edition` is the same directory, and so
+        // is each directory above it, down from the top of the repository.
+        let above = git.run(&["rev-parse", "--show-prefix"])?;
+        let tracked = git.run(&["ls-files", "-z", "--", &format!(":(top,icase,literal){above}.edition")])?;
         if let Some(name) = tracked.split('\0').find(|n| !n.is_empty() && *n != ".edition/.gitignore") {
             return Err(format!(
                 "{name} is tracked by git; `.edition/` is per-machine and must never be committed (git rm --cached it)"

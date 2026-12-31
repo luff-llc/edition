@@ -294,7 +294,7 @@ fn a_ledger_branch_rewritten_on_the_remote_is_detected() {
     let (root, work) = two_entry_ledger("rewrite");
     assert_eq!(edition(&work, &["verify", "--online"]).code, 0);
     // Someone force-pushes the branch back to its first commit plus a different one.
-    let first = git(&work, &["rev-parse", "refs/edition/ledger~1"]);
+    let first = git(&work, &["rev-parse", &format!("{}~1", ledger_ref())]);
     let one = git(&work, &["show", &format!("{first}:ledger.toml")]);
     publish_ledger(&root, "o1", &one, Some(&first), true);
     let v = edition(&work, &["verify", "--online"]);
@@ -1150,7 +1150,7 @@ fn an_in_tree_ledger_migrates_to_the_branch_once() {
     assert_eq!(ok.code, 0, "{}", ok.all());
     let text = ledger_text(&work);
     assert_eq!(text.matches("[[entry]]").count(), 2, "{text}");
-    let commits = git(&work, &["rev-list", "--count", "refs/edition/ledger"]);
+    let commits = git(&work, &["rev-list", "--count", &ledger_ref()]);
     assert_eq!(commits, "2", "one commit per entry");
     let listed = edition(&work, &["ledger"]);
     assert_eq!(listed.stdout.matches("deploy").count(), 2, "{}", listed.stdout);
@@ -1235,12 +1235,12 @@ fn a_lost_push_answer_does_not_duplicate_the_entry() {
     let (root, work) = project("dedupe", BASE_CONFIG, "0.6.0-dev");
     let origin = root.join("origin.git").display().to_string();
     let g = edition::git::Git::new(&work);
-    let store = edition::ledger_store::Store::new(&g, "edition/ledger");
+    let store = edition::ledger_store::Store::new(&g, "origin", "edition/ledger");
     let first = store.append(&origin, &origin, &entry("one", "")).expect("append");
-    let before = git(&work, &["rev-parse", edition::ledger_store::CACHE]);
+    let before = git(&work, &["rev-parse", &ledger_ref()]);
     store.append(&origin, &origin, &entry("two", "")).expect("append");
     // The push of "two" went through, but this recorder never learned it.
-    git(&work, &["update-ref", edition::ledger_store::CACHE, &before]);
+    git(&work, &["update-ref", &ledger_ref(), &before]);
     let again = store.append(&origin, &origin, &entry("two", "")).expect("retry");
     assert_eq!(again.id, "two");
     let text = ledger_text(&work);
@@ -1271,6 +1271,11 @@ fn an_outcome_survives_a_crash_after_the_outward_step_and_is_reconciled_once() {
     assert_eq!(next.code, 1, "{}", next.all());
     assert!(next.stderr.contains("edition ledger reconcile"), "{}", next.stderr);
 
+    git(&work, &["checkout", "-q", "-b", "theirs"]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "Not merged"]);
+    let refused = edition(&work, &["ledger", "reconcile"]);
+    assert!(refused.code == 1 && refused.stderr.contains("nor a release line"), "{}", refused.all());
+    git(&work, &["checkout", "-q", "main"]);
     let dry = edition(&work, &["ledger", "reconcile"]);
     assert_eq!(dry.code, 0, "{}", dry.all());
     assert!(ledger_text(&work).is_empty(), "a dry run publishes nothing");
@@ -1516,7 +1521,7 @@ fn validation_cost_for_5000_entries() {
     drop(stdin);
     assert!(child.wait().expect("wait").success());
     let tip = git(&dir, &["rev-parse", "refs/heads/edition/ledger"]);
-    let store = edition::ledger_store::Store::new(&g, "edition/ledger");
+    let store = edition::ledger_store::Store::new(&g, "origin", "edition/ledger");
     let start = std::time::Instant::now();
     store.validate_new(None, &tip).expect("valid");
     eprintln!("validated 5000 ledger commits in {:?}", start.elapsed());

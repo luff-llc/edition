@@ -16,6 +16,7 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() -> std::io::R
     let mut run = Command::new(env!("CARGO_BIN_EXE_edition"));
     let mut child = run
         .current_dir(&work)
+        .env("XDG_STATE_HOME", root.join("state"))
         .args([
             "run",
             "--every",
@@ -63,6 +64,7 @@ fn a_run_refuses_a_replaced_commit_and_stops_when_its_line_moves() -> std::io::R
 
     let mut interrupted = Command::new(env!("CARGO_BIN_EXE_edition"))
         .current_dir(&writer)
+        .env("XDG_STATE_HOME", root.join("state"))
         .args(["run", "--", "sh", "-c", "trap '' TERM; echo \"$$\"; exec sleep 30"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

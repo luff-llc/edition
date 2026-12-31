@@ -162,7 +162,7 @@ fn a_claim_lands_only_while_the_number_is_still_free() {
     use edition::{git::Git, ledger, ledger_store::Store};
     let a = app("claim-cas", "");
     let git = Git::new(&a.work);
-    let store = Store::new(&git, "edition/ledger");
+    let store = Store::new(&git, "origin", "edition/ledger");
     let url = a.work.parent().expect("root").join("origin.git").display().to_string();
     let entry = |id: &str| ledger::Entry {
         id: id.into(),
@@ -183,7 +183,7 @@ fn a_claim_lands_only_while_the_number_is_still_free() {
         let ok = free(entries);
         if asked.get() == 1 {
             let git = Git::new(&theirs);
-            Store::new(&git, "edition/ledger").append(&url, &url, &entry("theirs")).expect("the other claim");
+            Store::new(&git, "origin", "edition/ledger").append(&url, &url, &entry("theirs")).expect("the other claim");
         }
         ok
     });
@@ -218,7 +218,9 @@ fn a_number_taken_while_the_plan_is_made_stops_the_build() {
             build: Some("79".into()),
             ..Default::default()
         };
-        Store::new(&Git::new(&other), "edition/ledger").append(&theirs, &theirs, &claim).expect("their claim");
+        Store::new(&Git::new(&other), "origin", "edition/ledger")
+            .append(&theirs, &theirs, &claim)
+            .expect("their claim");
     }
     write(&bins, "url", &origin);
     let dry = edition(&a.work, &["deploy", "ios-internal", "main"]);
@@ -529,7 +531,7 @@ fn had(a: &App, channel: &str, tier: &str, version: &str, commit: &str) {
         commit: commit.into(),
         ..Default::default()
     };
-    Store::new(&Git::new(&a.work), "edition/ledger").append(&url, &url, &e).expect("append");
+    Store::new(&Git::new(&a.work), "origin", "edition/ledger").append(&url, &url, &e).expect("append");
 }
 
 #[test]
@@ -664,7 +666,8 @@ fn a_dev_entry_is_no_release() {
         notes: vec!["feature video: Video books.".into()],
         ..Default::default()
     };
-    let add = |tier: &str| Store::new(&git, "edition/ledger").append(&url, &url, &told(tier)).expect("append");
+    let add =
+        |tier: &str| Store::new(&git, "origin", "edition/ledger").append(&url, &url, &told(tier)).expect("append");
     add("dev");
     a.refused(&["deploy", "ios-internal", "main"], "is planned for 1.3.0, and this build is 1.3.1");
     add("staging");
@@ -771,7 +774,7 @@ fn a_ledger_line_that_is_no_note_stops_nothing() {
         notes: vec!["something else".into()],
         ..Default::default()
     };
-    Store::new(&Git::new(&a.work), "edition/ledger").append(&url, &url, &odd).expect("append");
+    Store::new(&Git::new(&a.work), "origin", "edition/ledger").append(&url, &url, &odd).expect("append");
     for args in [["notes", "ios-internal"], ["changelog", "ios-internal"]] {
         let out = edition(&a.work, &args);
         assert!(out.code == 0 && out.stderr.contains("\"something else\" is not a note; left out"), "{}", out.all());

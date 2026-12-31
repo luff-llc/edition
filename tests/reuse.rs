@@ -327,6 +327,7 @@ fn hidden_changes_changes_during_a_run_and_a_different_runner_are_never_the_same
     let home = root.join("home");
     std::fs::create_dir_all(&home).expect("home");
     let home = home.to_string_lossy().to_string();
+    git(&work, &["config", "--unset", "user.name"]);
     let unnamed =
         edition_env(&work, &["check", "--independent-of", "builder"], &[("EDITION_ACTOR", ""), ("HOME", &home)]);
     assert_eq!(unnamed.code, 1);

@@ -203,6 +203,13 @@ pub fn set_version(dir: &Path, v: &str) {
     write(dir, "pkg/package.json", &format!("{{\n  \"name\": \"lib\",\n  \"version\": \"{v}\"\n}}\n"));
 }
 
+/// An identity for git that Edition's own code runs in the test, on any machine.
+fn identify(clone: &Path) {
+    for (k, v) in [("user.name", "Test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false")] {
+        git(clone, &["config", k, v]);
+    }
+}
+
 /// A work clone of a bare origin with main at `version`, pushed.
 pub fn project(name: &str, config: &str, version: &str) -> (PathBuf, PathBuf) {
     let root = tmp(name);
@@ -210,6 +217,7 @@ pub fn project(name: &str, config: &str, version: &str) -> (PathBuf, PathBuf) {
     git(&root, &["init", "-q", "--bare", origin.to_str().expect("utf8")]);
     let work = root.join("work");
     git(&root, &["clone", "-q", origin.to_str().expect("utf8"), "work"]);
+    identify(&work);
     git(&work, &["checkout", "-q", "-b", "main"]);
     write(&work, "edition.toml", config);
     write(&work, ".gitignore", "*deploys*.txt\nreview.txt\n");
@@ -224,6 +232,7 @@ pub fn project(name: &str, config: &str, version: &str) -> (PathBuf, PathBuf) {
 pub fn other_clone(root: &Path, name: &str) -> PathBuf {
     let origin = root.join("origin.git");
     git(root, &["clone", "-q", origin.to_str().expect("utf8"), name]);
+    identify(&root.join(name));
     root.join(name)
 }
 
@@ -258,12 +267,17 @@ pub fn forge_alias(root: &Path, work: &Path) {
     git(work, &["config", &format!("url.{}.insteadOf", origin.display()), "https://github.com/example/lib.git"]);
 }
 
+/// The local copy of the ledger in `project`'s clones.
+pub fn ledger_ref() -> String {
+    edition::ledger_store::copy_ref("origin", "edition/ledger")
+}
+
 /// The ledger as last published to origin (empty when nothing was recorded).
 pub fn ledger_text(work: &Path) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(work)
-        .args(["show", "refs/edition/ledger:ledger.toml"])
+        .args(["show", &format!("{}:ledger.toml", ledger_ref())])
         .output()
         .expect("git");
     let local = String::from_utf8_lossy(&out.stdout).to_string();
