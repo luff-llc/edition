@@ -259,6 +259,11 @@ so an edit between dry run and apply invalidates the receipt.
   helpers, which Edition uses as they are.
 - Pull-request heads are mutable: Edition records the head SHA it checked, but the branch
   can move after the pull request is opened.
+- A clone can tell that the ledger was rewritten only by the copy it kept, so the first time it
+  reads a ledger branch there is nothing to compare, and Edition says so. A clone used with 0.2.0
+  or older kept its copy in `refs/edition/ledger`, which is no longer read. Check it once by hand:
+  `git fetch origin edition/ledger && git merge-base --is-ancestor refs/edition/ledger FETCH_HEAD && git update-ref -d refs/edition/ledger`.
+  If the second command fails, the remote ledger was rewritten since that clone last read it.
 - Ledger anchoring depends on a protected remote ledger branch. Entries are chained, not
   signed: whoever can push that branch can add one, and `requires`, build numbers and
   `status` believe it. A very high build number there raises every later one of that

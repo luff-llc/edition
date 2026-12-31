@@ -617,7 +617,8 @@ written.
   that along the branch's first-parent history every version is a prefix of the next,
   naming the first commit that edited, removed or reordered an entry.
 - **Anchor and validation.** Edition keeps the last remote tip it saw in a
-  ref of its own for each remote and ledger branch, so a checkout that names another ledger
+  ref of its own for each remote and ledger branch (`refs/edition/ledger-HASH`), and says when
+  it reads one for the first time, with nothing earlier to compare it with; so a checkout that names another ledger
   does not move the copy of main's. Every outward plan and `verify --online` read the remote branch
   and refuse a tip that does not descend from it (a force push, a deletion). When the tip
   has moved, every new first-parent commit is validated as an exact one-entry extension

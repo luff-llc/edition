@@ -350,7 +350,7 @@ fn a_branch_does_not_bring_them_for_a_project_below_the_top_either() {
 /// A branch may name any ledger, and this clone's copy of main's stays what it was.
 #[test]
 fn a_ledger_a_branch_names_does_not_replace_mains() {
-    let (_root, work) = project("own-ledger", BASE_CONFIG, "0.6.0-dev");
+    let (root, work) = project("own-ledger", BASE_CONFIG, "0.6.0-dev");
     assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
     let good = git(&work, &["rev-parse", &ledger_ref()]);
     let g = edition::git::Git::new(&work);
@@ -364,19 +364,53 @@ fn a_ledger_a_branch_names_does_not_replace_mains() {
     let tree = feed(&work, &["mktree"], format!("100644 blob {blob}\tledger.toml\n").as_bytes());
     let forged = feed(&work, &["commit-tree", &tree, "-p", &good, "-m", "x"], b"");
     git(&work, &["push", "-q", "origin", &format!("{forged}:refs/heads/notes/ledger")]);
+    // Or main's own name for it, on another remote.
+    git(&root, &["clone", "-q", "--bare", "origin.git", "fork.git"]);
+    git(&work, &["remote", "add", "fork", root.join("fork.git").to_str().expect("utf8")]);
+    git(&work, &["push", "-q", "fork", &format!("{forged}:refs/heads/edition/ledger")]);
 
     git(&work, &["checkout", "-q", "-b", "theirs"]);
-    write(&work, "edition.toml", &format!("ledger_branch = \"notes/ledger\"\n{BASE_CONFIG}"));
-    commit_all(&work, "Theirs");
-    for args in
-        [&["deploy", "staging-home", "main"][..], &["cut", "0.6"], &["verify", "--online"], &["status", "--online"]]
-    {
-        edition(&work, args);
-        assert_eq!(git(&work, &["rev-parse", &ledger_ref()]), good, "{args:?} moved the copy");
+    for names in ["ledger_branch = \"notes/ledger\"", "remote = \"fork\""] {
+        write(&work, "edition.toml", &format!("{names}\n{BASE_CONFIG}"));
+        commit_all(&work, "Theirs");
+        let first = edition(&work, &["status", "--online"]);
+        assert!(
+            first.stderr.contains("read here for the first time") && first.stdout.contains("main "),
+            "{}",
+            first.all()
+        );
+        for args in
+            [&["deploy", "staging-home", "main"][..], &["cut", "0.6"], &["verify", "--online"], &["status", "--online"]]
+        {
+            edition(&work, args);
+            assert_eq!(git(&work, &["rev-parse", &ledger_ref()]), good, "{names} {args:?} moved the copy");
+        }
     }
     git(&work, &["checkout", "-q", "main"]);
     assert!(!edition(&work, &["status"]).all().contains("mallory"));
     assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+}
+
+#[test]
+fn a_ledger_read_for_the_first_time_is_said_to_be() {
+    let (root, work) = project("first-read", BASE_CONFIG, "0.6.0-dev");
+    // No ledger anywhere: once asked, that is an answer.
+    assert!(edition(&work, &["status", "--online"]).stdout.contains("nothing recorded"));
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+    let other = other_clone(&root, "other");
+    for args in [&["status"][..], &["ledger"], &["verify"]] {
+        let out = edition(&other, args);
+        assert!(out.stdout.contains("not read in this clone yet"), "{args:?}: {}", out.all());
+        assert!(!out.stdout.contains("nothing recorded") && !out.stdout.contains("no entries"), "{}", out.all());
+    }
+    let first = "read here for the first time";
+    let out = edition(&other, &["verify", "--online"]);
+    assert!(out.stderr.contains(&format!("edition/ledger on origin: {first}")), "{}", out.all());
+    assert!(out.stderr.contains("(1 entries)") && out.stdout.contains(&format!("was {first}")), "{}", out.all());
+    let again = edition(&other, &["verify", "--online"]);
+    assert!(!again.all().contains(first) && again.stdout.contains("extends what was seen"), "{}", again.all());
+    // The clone that recorded it has its copy already.
+    assert!(!edition(&work, &["verify", "--online"]).all().contains(first));
 }
 
 #[test]

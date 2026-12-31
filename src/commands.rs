@@ -732,6 +732,10 @@ pub fn status(c: &Ctx) -> Res {
     }
     let entries = c.entries(Some(&view))?;
     let current = ledger::current_by_channel(&entries);
+    let unread = c.store().unread(view.online());
+    if unread {
+        crate::say!("\n{} is not read in this clone yet (pass --online)", l.cfg.ledger_branch);
+    }
     crate::say!("\nchannels:");
     for (name, ch) in &l.cfg.channels {
         let held = current
@@ -746,9 +750,11 @@ pub fn status(c: &Ctx) -> Res {
                 let failed = if e.result == "ok" { "" } else { ", a step after the deploy failed" };
                 format!("{} ({}) {}{freshness}{failed}", e.ref_, short(&e.commit), e.at)
             })
-            .unwrap_or_else(
-                || if ch.tier == Tier::Dev { "not recorded (dev)".into() } else { "nothing recorded".into() },
-            );
+            .unwrap_or_else(|| match ch.tier {
+                Tier::Dev => "not recorded (dev)".into(),
+                _ if unread => "not read here yet".into(),
+                _ => "nothing recorded".into(),
+            });
         crate::say!("  {name:<22} {:<8} {:<10} {:<40} {held}", ch.tier.name(), ch.kind, ch.target);
     }
     if !l.cfg.platforms.is_empty() {
@@ -2091,7 +2097,9 @@ pub fn ledger_cmd(c: &Ctx, channel: Option<&str>) -> Res {
             e.by
         );
     }
-    if n == 0 {
+    if c.store().unread(view.online()) {
+        crate::say!("({} is not read in this clone yet; pass --online)", c.l.cfg.ledger_branch);
+    } else if n == 0 {
         crate::say!("(no entries on the {} branch)", c.l.cfg.ledger_branch);
     }
     Ok(0)

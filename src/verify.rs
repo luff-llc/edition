@@ -333,10 +333,14 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
     // The remote anchors the ledger: its branch must descend from everything seen
     // before. Whoever can rewrite that branch on the remote can rewrite the ledger.
     if view.online() {
+        let first = store.cached().is_none();
         match store.sync(&view.fetch_url) {
-            Ok(Some(tip)) => {
-                r.ok.push(format!("{branch} on {} is at {} and extends what was seen", view.remote, short(&tip)))
-            }
+            Ok(Some(tip)) => r.ok.push(format!(
+                "{branch} on {} is at {} and {}",
+                view.remote,
+                short(&tip),
+                if first { "was read here for the first time" } else { "extends what was seen" }
+            )),
             Ok(None) => r.ok.push(format!("{branch}: not on {} yet; nothing recorded", view.remote)),
             Err(e) => {
                 r.errors.push(e);
@@ -345,6 +349,9 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
         }
     } else {
         r.warnings.push(format!("{branch}: the remote anchor is unverified offline (pass --online)"));
+        if store.unread(false) {
+            r.warnings.push(format!("{branch}: not read in this clone yet (pass --online)"));
+        }
     }
     let entries = match store.load_local() {
         Ok(e) => e,
