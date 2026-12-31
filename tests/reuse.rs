@@ -252,7 +252,7 @@ fn a_release_tag_needs_a_clean_passing_check_of_the_commit_and_runs_nothing_to_d
 
     // While a fresh repeat runs, the earlier pass answers neither a check nor a tag.
     use std::process::{Command, Stdio};
-    std::fs::write(root.join("pause"), "2").expect("pause");
+    std::fs::write(root.join("pause"), "4").expect("pause");
     let fresh = Command::new(env!("CARGO_BIN_EXE_edition"))
         .args(["check", "--fresh"])
         .current_dir(&work)
@@ -263,8 +263,15 @@ fn a_release_tag_needs_a_clean_passing_check_of_the_commit_and_runs_nothing_to_d
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    let during = edition(&work, &["tag", "0.6.0"]);
+    // Asked until the repeat has begun, however long this machine takes to begin it.
+    let mut during = edition(&work, &["tag", "0.6.0"]);
+    for _ in 0..200 {
+        if during.code == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        during = edition(&work, &["tag", "0.6.0"]);
+    }
     assert_eq!(during.code, 1, "{}", during.all());
     assert!(during.stderr.contains("no passing `edition check`"), "{}", during.all());
     assert!(fresh.wait_with_output().expect("fresh").status.success());
@@ -327,6 +334,7 @@ fn hidden_changes_changes_during_a_run_and_a_different_runner_are_never_the_same
     let home = root.join("home");
     std::fs::create_dir_all(&home).expect("home");
     let home = home.to_string_lossy().to_string();
+    git(&work, &["config", "--unset", "user.name"]);
     let unnamed =
         edition_env(&work, &["check", "--independent-of", "builder"], &[("EDITION_ACTOR", ""), ("HOME", &home)]);
     assert_eq!(unnamed.code, 1);

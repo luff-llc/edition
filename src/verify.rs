@@ -65,7 +65,8 @@ pub fn run(l: &Loaded, online: bool) -> Report {
     ledger_checks(l, &git, &view, &mut r);
     if let Some(tip) = view.branch(&l.cfg.main).filter(|_| l.cfg.notes.is_some()) {
         // A ledger that cannot be read is reported by its own check above.
-        let entries = crate::ledger_store::Store::new(&git, &l.cfg.ledger_branch).load_local().unwrap_or_default();
+        let entries =
+            crate::ledger_store::Store::new(&git, &l.cfg.remote, &l.cfg.ledger_branch).load_local().unwrap_or_default();
         match crate::notes::read(l, &git, &entries, tip) {
             Ok(n) => r.ok.push(format!("{} release note(s) on {} are well formed", n.len(), l.cfg.main)),
             Err(bad) => r.errors.extend(bad),
@@ -306,7 +307,7 @@ fn pins(l: &Loaded, git: &Git, online: bool, r: &mut Report) {
 }
 
 fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
-    let store = crate::ledger_store::Store::new(git, &l.cfg.ledger_branch);
+    let store = crate::ledger_store::Store::new(git, &l.cfg.remote, &l.cfg.ledger_branch);
     let branch = l.cfg.ledger_branch.clone();
     match crate::pending::Pending::at(&l.root).list() {
         Ok(runs) => {
@@ -332,10 +333,14 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
     // The remote anchors the ledger: its branch must descend from everything seen
     // before. Whoever can rewrite that branch on the remote can rewrite the ledger.
     if view.online() {
+        let first = store.cached().is_none();
         match store.sync(&view.fetch_url) {
-            Ok(Some(tip)) => {
-                r.ok.push(format!("{branch} on {} is at {} and extends what was seen", view.remote, short(&tip)))
-            }
+            Ok(Some(tip)) => r.ok.push(format!(
+                "{branch} on {} is at {} and {}",
+                view.remote,
+                short(&tip),
+                if first { "was read here for the first time" } else { "extends what was seen" }
+            )),
             Ok(None) => r.ok.push(format!("{branch}: not on {} yet; nothing recorded", view.remote)),
             Err(e) => {
                 r.errors.push(e);
@@ -344,6 +349,9 @@ fn ledger_checks(l: &Loaded, git: &Git, view: &RemoteView, r: &mut Report) {
         }
     } else {
         r.warnings.push(format!("{branch}: the remote anchor is unverified offline (pass --online)"));
+        if store.unread(false) {
+            r.warnings.push(format!("{branch}: not read in this clone yet (pass --online)"));
+        }
     }
     let entries = match store.load_local() {
         Ok(e) => e,

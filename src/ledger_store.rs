@@ -4,17 +4,21 @@
 //! The branch holds one file, `ledger.toml`; each recorded action is one commit that
 //! appends one entry. Edition writes it with plumbing (`hash-object`, `mktree`,
 //! `commit-tree`) without touching the user's checkout, and publishes it with a
-//! compare-and-swap push. A local copy of the last remote tip it saw is kept in
-//! `refs/edition/ledger`; a remote tip that does not descend from it means the remote
-//! branch was rewritten.
+//! compare-and-swap push. A local copy of the last remote tip it saw is kept in a ref
+//! (`copy_ref`); a remote tip that does not descend from it means the remote branch was
+//! rewritten.
 
 use crate::git::Git;
 use crate::ledger::{self, Entry};
 
 pub const FILE: &str = "ledger.toml";
 
-/// The local copy of the remote ledger branch's tip.
-pub const CACHE: &str = "refs/edition/ledger";
+/// The local copy of a remote ledger branch's tip. Each remote and branch has its own, since
+/// the checkout says which they are: a branch that names another ledger must not move the copy
+/// that main's is judged by. Hashed, because a volume may ignore case in the names of refs.
+pub fn copy_ref(remote: &str, branch: &str) -> String {
+    format!("refs/edition/ledger-{}", &crate::util::sha256_hex(format!("{remote}\n{branch}").as_bytes())[..32])
+}
 
 const INCOMING: &str = "refs/edition/ledger-incoming";
 
@@ -25,11 +29,14 @@ pub const ATTEMPTS: usize = 8;
 pub struct Store<'a> {
     pub git: &'a Git,
     pub branch: String,
+    remote: String,
+    /// Where the local copy is kept (`copy_ref`).
+    copy: String,
 }
 
 impl<'a> Store<'a> {
-    pub fn new(git: &'a Git, branch: &str) -> Store<'a> {
-        Store { git, branch: branch.to_string() }
+    pub fn new(git: &'a Git, remote: &str, branch: &str) -> Store<'a> {
+        Store { git, branch: branch.to_string(), remote: remote.to_string(), copy: copy_ref(remote, branch) }
     }
 
     fn remote_ref(&self) -> String {
@@ -49,7 +56,13 @@ impl<'a> Store<'a> {
 
     /// The local copy's tip, if any.
     pub fn cached(&self) -> Option<String> {
-        self.git.resolve(CACHE)
+        self.git.resolve(&self.copy)
+    }
+
+    /// Whether the remote was not asked and there is no local copy either, so that having no
+    /// entries here says nothing about what is recorded.
+    pub fn unread(&self, online: bool) -> bool {
+        !online && self.cached().is_none()
     }
 
     /// Entries as last seen (offline: unverified against the remote).
@@ -76,7 +89,8 @@ impl<'a> Store<'a> {
     }
 
     /// Reads the remote branch and moves the local copy to it, refusing a remote that
-    /// was rewritten (its tip does not descend from what was seen before) or deleted.
+    /// was rewritten (its tip does not descend from what was seen before) or deleted. A first
+    /// read has nothing to be compared with, and says so.
     pub fn sync(&self, url: &str) -> Result<Option<String>, String> {
         let tip = self.fetch(url)?;
         match (self.cached(), &tip) {
@@ -103,9 +117,24 @@ impl<'a> Store<'a> {
             if self.cached().as_deref() != Some(t.as_str()) {
                 self.validate_new(self.cached().as_deref(), t)?;
             }
-            self.git.run(&["update-ref", CACHE, t])?;
+            let first = self.cached().is_none();
+            self.keep(t)?;
+            if first {
+                crate::warn!(
+                    "{} on {}: read here for the first time, at {} ({} entries); nothing earlier in this clone to compare it with",
+                    self.branch,
+                    self.remote,
+                    crate::util::short(t),
+                    self.load_local()?.len()
+                );
+            }
         }
         Ok(tip)
+    }
+
+    /// Makes `tip` the local copy.
+    pub fn keep(&self, tip: &str) -> Result<(), String> {
+        self.git.run(&["update-ref", &self.copy, tip]).map(|_| ())
     }
 
     /// The text a valid commit must hold: its parent's ledger (or the header, for the
@@ -322,7 +351,7 @@ impl<'a> Store<'a> {
             let refspec = format!("{commit}:{}", self.remote_ref());
             match self.git.run(&["push", "-q", "--atomic", &lease, push_url, &refspec]) {
                 Ok(_) => {
-                    self.git.run(&["update-ref", CACHE, &commit])?;
+                    self.keep(&commit)?;
                     return Ok(written);
                 }
                 Err(e) => last_err = e,

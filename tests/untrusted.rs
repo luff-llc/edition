@@ -332,6 +332,99 @@ fn a_branch_does_not_bring_this_machines_own_files() {
 }
 
 #[test]
+fn a_branch_does_not_bring_them_for_a_project_below_the_top_either() {
+    let (_root, work) = project("brings-local-below", BASE_CONFIG, "0.6.0-dev");
+    let app = work.join("a[p]p");
+    write(&app, "edition.toml", BASE_CONFIG);
+    write(&app, ".edition/.gitignore", "*\n");
+    std::fs::set_permissions(app.join(".edition"), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    git(&work, &["add", "-f", "a[p]p/.edition/.gitignore"]);
+    let at = |out: &Out| assert!(!out.stderr.contains("is tracked by git"), "{}", out.all());
+    at(&edition(&app, &["status"]));
+    let blob = feed(&work, &["hash-object", "-w", "--stdin"], b"main = \"wip\"\n");
+    git(&work, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},A[P]P/.edition/local.toml")]);
+    let out = edition(&app, &["status"]);
+    assert!(out.code == 2 && out.stderr.contains("A[P]P/.edition/local.toml is tracked by git"), "{}", out.all());
+}
+
+/// A branch may name any ledger, and this clone's copy of main's stays what it was.
+#[test]
+fn a_ledger_a_branch_names_does_not_replace_mains() {
+    let (root, work) = project("own-ledger", BASE_CONFIG, "0.6.0-dev");
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+    let good = git(&work, &["rev-parse", &ledger_ref()]);
+    let g = edition::git::Git::new(&work);
+    let last = edition::ledger::parse_ledger(&ledger_text(&work)).expect("ledger").pop().expect("entry");
+    let mut e = last.clone();
+    (e.id, e.by) = ("forged".into(), "mallory".into());
+    e.prev = edition::ledger::entry_hash(&g, &last).expect("hash");
+    let mut text = g.run_bytes(&["show", &format!("{good}:ledger.toml")]).expect("show");
+    text.extend(edition::ledger::render(&e).as_bytes());
+    let blob = feed(&work, &["hash-object", "-w", "--stdin"], &text);
+    let tree = feed(&work, &["mktree"], format!("100644 blob {blob}\tledger.toml\n").as_bytes());
+    let forged = feed(&work, &["commit-tree", &tree, "-p", &good, "-m", "x"], b"");
+    git(&work, &["push", "-q", "origin", &format!("{forged}:refs/heads/notes/ledger")]);
+    // Or main's own name for it, on another remote.
+    git(&root, &["clone", "-q", "--bare", "origin.git", "fork.git"]);
+    git(&work, &["remote", "add", "fork", root.join("fork.git").to_str().expect("utf8")]);
+    git(&work, &["push", "-q", "fork", &format!("{forged}:refs/heads/edition/ledger")]);
+
+    git(&work, &["checkout", "-q", "-b", "theirs"]);
+    for names in ["ledger_branch = \"notes/ledger\"", "remote = \"fork\""] {
+        write(&work, "edition.toml", &format!("{names}\n{BASE_CONFIG}"));
+        commit_all(&work, "Theirs");
+        let first = edition(&work, &["status", "--online"]);
+        assert!(
+            first.stderr.contains("read here for the first time") && first.stdout.contains("main "),
+            "{}",
+            first.all()
+        );
+        for args in
+            [&["deploy", "staging-home", "main"][..], &["cut", "0.6"], &["verify", "--online"], &["status", "--online"]]
+        {
+            edition(&work, args);
+            assert_eq!(git(&work, &["rev-parse", &ledger_ref()]), good, "{names} {args:?} moved the copy");
+        }
+    }
+    git(&work, &["checkout", "-q", "main"]);
+    assert!(!edition(&work, &["status"]).all().contains("mallory"));
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+}
+
+#[test]
+fn a_ledger_read_for_the_first_time_is_said_to_be() {
+    let (root, work) = project("first-read", BASE_CONFIG, "0.6.0-dev");
+    // No ledger anywhere: once asked, that is an answer.
+    assert!(edition(&work, &["status", "--online"]).stdout.contains("nothing recorded"));
+    assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
+    let other = other_clone(&root, "other");
+    for args in [&["status"][..], &["ledger"], &["verify"]] {
+        let out = edition(&other, args);
+        assert!(out.stdout.contains("not read in this clone yet"), "{args:?}: {}", out.all());
+        assert!(!out.stdout.contains("nothing recorded") && !out.stdout.contains("no entries"), "{}", out.all());
+    }
+    let first = "read here for the first time";
+    let out = edition(&other, &["verify", "--online"]);
+    assert!(out.stderr.contains(&format!("edition/ledger on origin: {first}")), "{}", out.all());
+    assert!(out.stderr.contains("(1 entries)") && out.stdout.contains(&format!("was {first}")), "{}", out.all());
+    let again = edition(&other, &["verify", "--online"]);
+    assert!(!again.all().contains(first) && again.stdout.contains("extends what was seen"), "{}", again.all());
+    // The clone that recorded it has its copy already.
+    assert!(!edition(&work, &["verify", "--online"]).all().contains(first));
+}
+
+#[test]
+fn an_unmerged_checkout_publishes_no_ledger_of_its_own() {
+    let (_root, work) = project("own-migrate", BASE_CONFIG, "0.6.0-dev");
+    git(&work, &["checkout", "-q", "-b", "theirs"]);
+    write(&work, "edition-ledger.toml", edition::ledger::HEADER);
+    write(&work, "edition.toml", &format!("ledger = \"edition-ledger.toml\"\n{BASE_CONFIG}"));
+    commit_all(&work, "Theirs");
+    let out = edition(&work, &["ledger", "migrate"]);
+    assert!(out.code == 1 && out.stderr.contains("is on neither origin/main nor a release line"), "{}", out.all());
+}
+
+#[test]
 fn a_repository_committed_as_files_is_not_one_to_read() {
     let (root, work) = project("bare-inside", BASE_CONFIG, "0.6.0-dev");
     git(&root, &["clone", "-q", "--bare", "origin.git", "work/lib"]);
@@ -355,7 +448,7 @@ fn a_ledger_that_would_not_parse_never_becomes_the_local_copy() {
     for (n, tail) in ["\n++ x\n", "\u{1e}", "\u{1e}\n", "\u{1f}", "\r\n", "\0"].iter().enumerate() {
         let (root, work) = project(&format!("ledger-tail-{n}"), BASE_CONFIG, "0.6.0-dev");
         assert_eq!(apply(&work, &["deploy", "staging-home", "main"]).code, 0);
-        let good = git(&work, &["rev-parse", "refs/edition/ledger"]);
+        let good = git(&work, &["rev-parse", &ledger_ref()]);
         let g = edition::git::Git::new(&work);
         let last = edition::ledger::parse_ledger(&ledger_text(&work)).expect("ledger").pop().expect("entry");
         let mut e = last.clone();
@@ -372,7 +465,7 @@ fn a_ledger_that_would_not_parse_never_becomes_the_local_copy() {
         git(&other, &["push", "-q", "origin", &format!("{bad}:refs/heads/edition/ledger")]);
         let v = edition(&work, &["verify", "--online"]);
         assert!(v.code == 1 && v.stdout.contains("invalid commit"), "{tail:?}: {}", v.all());
-        assert_eq!(git(&work, &["rev-parse", "refs/edition/ledger"]), good, "{tail:?}: the copy did not move");
+        assert_eq!(git(&work, &["rev-parse", &ledger_ref()]), good, "{tail:?}: the copy did not move");
 
         // So the branch can be put back, and everything works again.
         git(&other, &["push", "-q", "-f", "origin", &format!("{good}:refs/heads/edition/ledger")]);

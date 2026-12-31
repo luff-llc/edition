@@ -122,7 +122,7 @@ impl Ctx {
     }
 
     pub fn store(&self) -> crate::ledger_store::Store<'_> {
-        crate::ledger_store::Store::new(&self.git, &self.l.cfg.ledger_branch)
+        crate::ledger_store::Store::new(&self.git, &self.l.cfg.remote, &self.l.cfg.ledger_branch)
     }
 
     /// Ledger entries: synchronised with the remote when online, else as last seen.
@@ -189,7 +189,7 @@ impl Ctx {
         let lines = names.lines.branch.unwrap_or_else(|| crate::config::Lines::default().branch);
         if lines != l.cfg.lines.branch {
             return Err(format!(
-                "this checkout says release lines are `{}`, and {remote}/{main} says `{lines}`; deploy from a checkout of {remote}/{main}",
+                "this checkout says release lines are `{}`, and {remote}/{main} says `{lines}`; use a checkout of {remote}/{main}",
                 l.cfg.lines.branch
             ));
         }
@@ -732,6 +732,10 @@ pub fn status(c: &Ctx) -> Res {
     }
     let entries = c.entries(Some(&view))?;
     let current = ledger::current_by_channel(&entries);
+    let unread = c.store().unread(view.online());
+    if unread {
+        crate::say!("\n{} is not read in this clone yet (pass --online)", l.cfg.ledger_branch);
+    }
     crate::say!("\nchannels:");
     for (name, ch) in &l.cfg.channels {
         let held = current
@@ -746,9 +750,11 @@ pub fn status(c: &Ctx) -> Res {
                 let failed = if e.result == "ok" { "" } else { ", a step after the deploy failed" };
                 format!("{} ({}) {}{freshness}{failed}", e.ref_, short(&e.commit), e.at)
             })
-            .unwrap_or_else(
-                || if ch.tier == Tier::Dev { "not recorded (dev)".into() } else { "nothing recorded".into() },
-            );
+            .unwrap_or_else(|| match ch.tier {
+                Tier::Dev => "not recorded (dev)".into(),
+                _ if unread => "not read here yet".into(),
+                _ => "nothing recorded".into(),
+            });
         crate::say!("  {name:<22} {:<8} {:<10} {:<40} {held}", ch.tier.name(), ch.kind, ch.target);
     }
     if !l.cfg.platforms.is_empty() {
@@ -1385,7 +1391,7 @@ pub fn hotfix_start(c: &Ctx, line: &str) -> Res {
             "fix on {work}; edition bump {next} --apply; open a pull request into {branch} (never into {})",
             l.cfg.main
         )),
-        Step::note(&format!("once it is merged into {branch}: edition hotfix finish {next}")),
+        Step::note(&format!("once it is merged into {branch}: edition hotfix finish {next}, from {branch} or {} (a squash merge leaves {work} unmerged)", l.cfg.main)),
     ];
     c.run(&plan, Vec::new(), &[])
 }
@@ -2091,7 +2097,9 @@ pub fn ledger_cmd(c: &Ctx, channel: Option<&str>) -> Res {
             e.by
         );
     }
-    if n == 0 {
+    if c.store().unread(view.online()) {
+        crate::say!("({} is not read in this clone yet; pass --online)", c.l.cfg.ledger_branch);
+    } else if n == 0 {
         crate::say!("(no entries on the {} branch)", c.l.cfg.ledger_branch);
     }
     Ok(0)
@@ -2185,6 +2193,7 @@ pub fn ledger_migrate(c: &Ctx) -> Res {
     let mut problems = c.input_problems();
     problems.extend(c.clean_problems());
     let view = c.live_view()?;
+    problems.extend(c.merged_checkout(&view, "").err());
     let branch = l.cfg.ledger_branch.clone();
     if view.branch(&branch).is_some() {
         problems.push(format!("{} already has a {branch} branch; nothing to migrate onto", view.remote));
@@ -2234,7 +2243,7 @@ pub fn ledger_migrate(c: &Ctx) -> Res {
     let code = c.run(&plan, Vec::new(), &[])?;
     if c.mode.apply && code == 0 {
         if let Some(tip) = c.git.resolve(staging) {
-            c.git.run(&["update-ref", crate::ledger_store::CACHE, &tip])?;
+            c.store().keep(&tip)?;
         }
         crate::say!("migrated; remove {} from the tree in an ordinary commit", l.cfg.ledger);
     }
@@ -2256,6 +2265,7 @@ pub fn ledger_reconcile(c: &Ctx, abandon: bool) -> Res {
     let mut problems = c.input_problems();
     problems.extend(c.clean_problems());
     let view = c.live_view()?;
+    problems.extend(c.merged_checkout(&view, "").err());
     if !problems.is_empty() {
         return refuse(&problems);
     }

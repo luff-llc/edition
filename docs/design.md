@@ -164,7 +164,8 @@ a target, the platform it ships, the checks it needs, and the command that perfo
   The checkout does not say what those are: main is `origin/main`, or what
   `.edition/local.toml` names, and the release line template must be the one in
   `edition.toml` at main's tip. An old release line with another template is deployed from a
-  checkout of main. `cut`, `rc`, `tag`, `hotfix finish` and `forward` take the same rule,
+  checkout of main. `cut`, `rc`, `tag`, `hotfix finish`, `forward`, `ledger migrate` and
+  `ledger reconcile` take the same rule,
   since what may be tagged and which check it needs come from the checkout too.
   Every remote branch that matches the template counts, whoever created it: Edition has no
   record of who may open a line. Restrict creating and pushing `release/*` on the remote as
@@ -615,8 +616,10 @@ written.
 - **History.** Each commit on the branch appends one entry; `verify` checks the chain and
   that along the branch's first-parent history every version is a prefix of the next,
   naming the first commit that edited, removed or reordered an entry.
-- **Anchor and validation.** Edition keeps the last remote tip it saw in
-  `refs/edition/ledger`. Every outward plan and `verify --online` read the remote branch
+- **Anchor and validation.** Edition keeps the last remote tip it saw in a
+  ref of its own for each remote and ledger branch (`refs/edition/ledger-HASH`), and says when
+  it reads one for the first time, with nothing earlier to compare it with; so a checkout that names another ledger
+  does not move the copy of main's. Every outward plan and `verify --online` read the remote branch
   and refuse a tip that does not descend from it (a force push, a deletion). When the tip
   has moved, every new first-parent commit is validated as an exact one-entry extension
   of its parent: the tree holds only `ledger.toml`, the text is the parent's text plus
